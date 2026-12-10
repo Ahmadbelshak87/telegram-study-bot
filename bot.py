@@ -42,6 +42,14 @@ FONT_URLS = {
     ],
 }
 
+COMMON_FORMATTING_RULES = (
+    "5. Keep technical English terms alongside their Persian translations where appropriate.\n"
+    "6. CRITICAL FORMATTING RULE: Never use LaTeX dollar delimiters ($ or $$) and never use "
+    "LaTeX commands (such as \\theta, \\frac, \\sqrt, \\cos, \\sin). Write all math formulas "
+    "and variables in clean plain Unicode text (for example: θ, α, β, π, √(x² + y²), "
+    "y / x, x², ≤, ≥, ≠, →, ×, ÷) so they render cleanly in Telegram without any $ signs."
+)
+
 STUDY_NOTE_PROMPT = (
     "You are an expert academic assistant. Based strictly on the attached lecture "
     "audio, PDF, and/or handwritten note images for this single class session, write a "
@@ -60,14 +68,46 @@ STUDY_NOTE_PROMPT = (
     "speech into clean, concise academic Persian prose.\n"
     "4. Do not omit any extra point or example mentioned in the audio that is missing from "
     "the written notes; label such additions with [\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]. "
-    "Mark anything the instructor emphasized for exams with [\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f].\n"
-    "5. Remove filler words, greetings, off-topic remarks, and repetitions. If any part of "
-    "the audio is unclear, do not guess—mark it as [\u0646\u0627\u0645\u0641\u0647\u0648\u0645].\n"
-    "6. Keep technical English terms alongside their Persian translations where appropriate.\n"
-    "7. CRITICAL FORMATTING RULE: Never use LaTeX dollar delimiters ($ or $$) and never use "
-    "LaTeX commands (such as \\theta, \\frac, \\sqrt, \\cos, \\sin). Write all math formulas "
-    "and variables in clean plain Unicode text (for example: θ, α, β, π, √(x² + y²), "
-    "y / x, x², ≤, ≥, ≠, →, ×, ÷) so they render cleanly in Telegram without any $ signs."
+    "Mark anything the instructor emphasized for exams with [\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f]. "
+    "Remove filler words and repetitions; mark unclear audio as [\u0646\u0627\u0645\u0641\u0647\u0648\u0645].\n"
+    + COMMON_FORMATTING_RULES
+)
+
+EXAM_SUMMARY_PROMPT = (
+    "You are an expert academic tutor preparing a high-yield night-before-exam review sheet. "
+    "Based strictly on the attached lecture audio, PDF, and/or note images for this class "
+    "session, write a concise, structured exam summary in standard Persian (Farsi).\n"
+    "Follow these rules strictly:\n"
+    "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# ' "
+    "(including the session topic). Divide the summary into clear numbered sections "
+    "('## 1. ...', '## 2. ...' using Persian digits) separated by '---', covering: "
+    "(a) Core Definitions & Concepts, (b) Essential Formulas, Rules & Conditions, "
+    "(c) Key Problem-Solving Steps & Examples, and (d) Exam Traps & Instructor Emphases.\n"
+    "2. Keep every point brief, scannable, and bullet-pointed ('* ') so a student can review "
+    "the entire session in 10 minutes before an exam.\n"
+    "3. Highlight every point the instructor emphasized for exams with [\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f] "
+    "and extra audio-only insights with [\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc].\n"
+    "4. Do not invent information outside the provided materials.\n"
+    + COMMON_FORMATTING_RULES
+)
+
+PRACTICE_QUIZ_PROMPT = (
+    "You are an expert university examiner. Based strictly on the attached lecture audio, "
+    "PDF, and/or note images for this class session, design a comprehensive practice exam "
+    "with a complete answer key in standard Persian (Farsi).\n"
+    "Follow these rules strictly:\n"
+    "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# '. "
+    "Divide the output into three clearly numbered sections separated by '---':\n"
+    "   - '## 1. ...' Multiple-Choice Questions (8 to 10 conceptual and problem-solving "
+    "questions numbered 1 to 10, each with 4 options labeled with Persian letters).\n"
+    "   - '## 2. ...' Descriptive & Problem-Solving Questions (3 to 4 exam-style open "
+    "questions testing deeper understanding and derivations).\n"
+    "   - '## 3. ...' Complete Answer Key & Step-by-Step Explanations (provide the exact "
+    "correct choice and a brief, clear explanation for every single question in sections 1 and 2).\n"
+    "2. Prioritize topics marked or emphasized by the instructor during the lecture.\n"
+    "3. Ensure every question is solvable strictly from the provided session materials.\n"
+    "4. Keep explanations clear and instructional.\n"
+    + COMMON_FORMATTING_RULES
 )
 
 
@@ -128,6 +168,57 @@ def send_permanent_to_topic(chat_id, thread_id, text):
     max_len = 4000
     for i in range(0, len(text), max_len):
         bot.send_message(chat_id, text[i : i + max_len], **kwargs)
+
+
+def is_transient_api_error(exc):
+    err_str = str(exc).upper()
+    transient_markers = (
+        "503",
+        "429",
+        "500",
+        "502",
+        "504",
+        "UNAVAILABLE",
+        "RESOURCE_EXHAUSTED",
+        "HIGH DEMAND",
+        "OVERLOADED",
+        "DEADLINE_EXCEEDED",
+        "INTERNAL",
+    )
+    return any(marker in err_str for marker in transient_markers)
+
+
+def upload_file_with_retry(file_path, max_retries=3):
+    last_exc = None
+    for attempt in range(max_retries):
+        try:
+            uploaded = client.files.upload(file=file_path)
+            return wait_until_file_active(uploaded)
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_retries - 1 and is_transient_api_error(exc):
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise
+    raise last_exc
+
+
+def generate_content_with_retry(contents, max_retries=4):
+    retry_delays = [5, 10, 15, 25]
+    last_exc = None
+    for attempt in range(max_retries):
+        try:
+            return client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_retries - 1 and is_transient_api_error(exc):
+                time.sleep(retry_delays[attempt])
+                continue
+            raise
+    raise last_exc
 
 
 def clean_math_and_markdown(text):
@@ -241,7 +332,6 @@ def clean_math_and_markdown(text):
             cleaned_lines.append(f"📌 {title}" if title else "")
         else:
             line = line.replace("**", "")
-            # Highlight standalone numbered section headings if model omitted '#'
             if (
                 NUMBERED_HEADING_PATTERN.match(stripped)
                 and len(stripped) <= 95
@@ -292,7 +382,6 @@ def wrap_rtl_line(pdf, logical_text, max_width):
             if current_words:
                 lines.append(" ".join(current_words))
                 current_words = []
-            # Handle single token wider than max_width
             if pdf.get_string_width(to_rtl_visual(word)) <= max_width:
                 current_words = [word]
             else:
@@ -393,15 +482,142 @@ def wait_until_file_active(uploaded_file):
     return uploaded_file
 
 
+def process_queued_session(message, prompt, task_label, pdf_filename):
+    key = get_topic_key(message)
+    thread_id = message.message_thread_id
+    items = session_queues.get(key, [])
+
+    if not items:
+        send_status(
+            message.chat.id,
+            thread_id,
+            "No files or links in queue for this topic. Send audio, PDF, photos, or a Google Drive link first.",
+            auto_delete_seconds=12,
+        )
+        return
+
+    send_status(
+        message.chat.id,
+        thread_id,
+        f"Processing {len(items)} item(s) for {task_label}. Please wait...",
+    )
+
+    local_paths = []
+    temp_dirs = []
+    uploaded_files = []
+
+    try:
+        for item in items:
+            if item.get("type") == "gdrive":
+                tmp_dir = tempfile.mkdtemp()
+                temp_dirs.append(tmp_dir)
+                try:
+                    downloaded_path = gdown.download(
+                        url=item["url"],
+                        output=tmp_dir + os.sep,
+                        fuzzy=True,
+                        quiet=True,
+                    )
+                except Exception:
+                    downloaded_path = None
+
+                if not downloaded_path or not os.path.exists(downloaded_path):
+                    send_status(
+                        message.chat.id,
+                        thread_id,
+                        "Error downloading from Google Drive. Make sure sharing is set to 'Anyone with the link'.",
+                        auto_delete_seconds=20,
+                    )
+                    return
+
+                uploaded = upload_file_with_retry(downloaded_path)
+                uploaded_files.append(uploaded)
+
+            else:
+                try:
+                    file_info = bot.get_file(item["file_id"])
+                    downloaded = bot.download_file(file_info.file_path)
+                except Exception:
+                    send_status(
+                        message.chat.id,
+                        thread_id,
+                        f"Error downloading {item['label']}. Make sure direct Telegram files are under 20 MB, or send a Google Drive link instead.",
+                        auto_delete_seconds=20,
+                    )
+                    return
+
+                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=item["ext"])
+                tmp.write(downloaded)
+                tmp.close()
+                local_paths.append(tmp.name)
+
+                uploaded = upload_file_with_retry(tmp.name)
+                uploaded_files.append(uploaded)
+
+        response = generate_content_with_retry([*uploaded_files, prompt])
+
+        raw_output = response.text or "No output generated."
+        final_output = clean_math_and_markdown(raw_output)
+
+        # Delete temporary bot status messages before posting the final output and PDF
+        cleanup_status_messages(key)
+
+        send_permanent_to_topic(message.chat.id, thread_id, final_output)
+
+        pdf_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+        pdf_tmp.close()
+        local_paths.append(pdf_tmp.name)
+
+        generate_rtl_pdf(final_output, pdf_tmp.name)
+
+        first_line = next(
+            (ln.lstrip("📌").strip() for ln in final_output.splitlines() if ln.strip()),
+            task_label,
+        )
+        kwargs = {"message_thread_id": thread_id} if thread_id else {}
+        with open(pdf_tmp.name, "rb") as pdf_doc:
+            bot.send_document(
+                message.chat.id,
+                pdf_doc,
+                visible_file_name=pdf_filename,
+                caption=f"📄 {first_line[:180]}",
+                **kwargs,
+            )
+
+        session_queues.pop(key, None)
+
+    except Exception as exc:
+        send_status(
+            message.chat.id,
+            thread_id,
+            f"Processing failed: {exc}",
+            auto_delete_seconds=25,
+        )
+
+    finally:
+        for path in local_paths:
+            if os.path.exists(path):
+                os.remove(path)
+        for d in temp_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+        for uf in uploaded_files:
+            try:
+                client.files.delete(name=uf.name)
+            except Exception:
+                pass
+
+
 @bot.message_handler(commands=["start", "help"])
 def handle_help(message):
     help_text = (
-        "Ready to build your lecture notes.\n\n"
+        "Ready to build your lecture notes, exam summaries, and practice quizzes.\n\n"
         "1. Send session audio, PDF, note photos, or a public Google Drive link inside this lesson topic.\n"
-        "2. Send /build to combine all queued items into one structured Persian note and RTL PDF.\n"
-        "3. Send /clear to reset the current queue for this topic."
+        "2. Send /build for a complete structured Persian lecture note + RTL PDF.\n"
+        "3. Send /summary for a concise night-before-exam review + RTL PDF.\n"
+        "4. Send /quiz for practice exam questions with answer key + RTL PDF.\n"
+        "5. Send /clear to reset the current queue for this topic."
     )
-    send_status(message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=15)
+    send_status(message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=20)
 
 
 @bot.message_handler(commands=["clear"])
@@ -453,7 +669,7 @@ def handle_file(message):
         message.chat.id,
         message.message_thread_id,
         f"Queued: {label} (Total in queue: {count}).\n"
-        "Send more files/links or tap /build to generate the note.",
+        "Send more files/links or tap /build, /summary, or /quiz.",
     )
 
 
@@ -477,136 +693,38 @@ def handle_text(message):
         message.chat.id,
         message.message_thread_id,
         f"Queued: {len(urls)} Google Drive link(s) (Total in queue: {count}).\n"
-        "Send more files/links or tap /build to generate the note.",
+        "Send more files/links or tap /build, /summary, or /quiz.",
     )
 
 
 @bot.message_handler(commands=["build"])
 def handle_build(message):
-    key = get_topic_key(message)
-    thread_id = message.message_thread_id
-    items = session_queues.get(key, [])
-
-    if not items:
-        send_status(
-            message.chat.id,
-            thread_id,
-            "No files or links in queue for this topic. Send audio, PDF, photos, or a Google Drive link first.",
-            auto_delete_seconds=12,
-        )
-        return
-
-    send_status(
-        message.chat.id,
-        thread_id,
-        f"Processing {len(items)} item(s) with Gemini. Please wait...",
+    process_queued_session(
+        message,
+        prompt=STUDY_NOTE_PROMPT,
+        task_label="full lecture note",
+        pdf_filename="Session_Note.pdf",
     )
 
-    local_paths = []
-    temp_dirs = []
-    uploaded_files = []
 
-    try:
-        for item in items:
-            if item.get("type") == "gdrive":
-                tmp_dir = tempfile.mkdtemp()
-                temp_dirs.append(tmp_dir)
-                try:
-                    downloaded_path = gdown.download(
-                        url=item["url"],
-                        output=tmp_dir + os.sep,
-                        fuzzy=True,
-                        quiet=True,
-                    )
-                except Exception:
-                    downloaded_path = None
+@bot.message_handler(commands=["summary"])
+def handle_summary(message):
+    process_queued_session(
+        message,
+        prompt=EXAM_SUMMARY_PROMPT,
+        task_label="exam summary",
+        pdf_filename="Exam_Summary.pdf",
+    )
 
-                if not downloaded_path or not os.path.exists(downloaded_path):
-                    send_status(
-                        message.chat.id,
-                        thread_id,
-                        "Error downloading from Google Drive. Make sure sharing is set to 'Anyone with the link'.",
-                        auto_delete_seconds=20,
-                    )
-                    return
 
-                uploaded = client.files.upload(file=downloaded_path)
-                uploaded = wait_until_file_active(uploaded)
-                uploaded_files.append(uploaded)
-
-            else:
-                try:
-                    file_info = bot.get_file(item["file_id"])
-                    downloaded = bot.download_file(file_info.file_path)
-                except Exception:
-                    send_status(
-                        message.chat.id,
-                        thread_id,
-                        f"Error downloading {item['label']}. Make sure direct Telegram files are under 20 MB, or send a Google Drive link instead.",
-                        auto_delete_seconds=20,
-                    )
-                    return
-
-                tmp = tempfile.NamedTemporaryFile(delete=False, suffix=item["ext"])
-                tmp.write(downloaded)
-                tmp.close()
-                local_paths.append(tmp.name)
-
-                uploaded = client.files.upload(file=tmp.name)
-                uploaded = wait_until_file_active(uploaded)
-                uploaded_files.append(uploaded)
-
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[*uploaded_files, STUDY_NOTE_PROMPT],
-        )
-
-        raw_note = response.text or "No output generated."
-        final_note = clean_math_and_markdown(raw_note)
-
-        # Delete temporary bot status messages before posting the final note and PDF
-        cleanup_status_messages(key)
-
-        send_permanent_to_topic(message.chat.id, thread_id, final_note)
-
-        pdf_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
-        pdf_tmp.close()
-        local_paths.append(pdf_tmp.name)
-
-        generate_rtl_pdf(final_note, pdf_tmp.name)
-
-        first_line = next((ln.lstrip("📌").strip() for ln in final_note.splitlines() if ln.strip()), "Session Note")
-        kwargs = {"message_thread_id": thread_id} if thread_id else {}
-        with open(pdf_tmp.name, "rb") as pdf_doc:
-            bot.send_document(
-                message.chat.id,
-                pdf_doc,
-                visible_file_name="Session_Note.pdf",
-                caption=f"📄 {first_line[:180]}",
-                **kwargs,
-            )
-
-        session_queues.pop(key, None)
-
-    except Exception as exc:
-        send_status(
-            message.chat.id,
-            thread_id,
-            f"Processing failed: {exc}",
-            auto_delete_seconds=25,
-        )
-
-    finally:
-        for path in local_paths:
-            if os.path.exists(path):
-                os.remove(path)
-        for d in temp_dirs:
-            shutil.rmtree(d, ignore_errors=True)
-        for uf in uploaded_files:
-            try:
-                client.files.delete(name=uf.name)
-            except Exception:
-                pass
+@bot.message_handler(commands=["quiz"])
+def handle_quiz(message):
+    process_queued_session(
+        message,
+        prompt=PRACTICE_QUIZ_PROMPT,
+        task_label="practice quiz",
+        pdf_filename="Practice_Quiz.pdf",
+    )
 
 
 if __name__ == "__main__":
