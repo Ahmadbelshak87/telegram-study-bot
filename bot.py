@@ -9,6 +9,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
 import gdown
 from google import genai
+from google.genai import types
 from fpdf import FPDF
 import arabic_reshaper
 from bidi.algorithm import get_display
@@ -51,25 +52,29 @@ COMMON_FORMATTING_RULES = (
 )
 
 STUDY_NOTE_PROMPT = (
-    "You are an expert academic assistant. Based strictly on the attached lecture "
-    "audio, PDF, and/or handwritten note images for this single class session, write a "
-    "complete, well-structured, ready-to-study lecture note in standard Persian (Farsi).\n"
+    "You are an expert academic transcriber and lecture editor. Based strictly on the "
+    "attached lecture audio, PDF, and/or handwritten note images for this single class "
+    "session, produce a complete, faithful, word-for-word structured lecture note in "
+    "standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
-    "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a clear main session title "
-    "prefixed with '# '. Then divide the entire lecture into logical, sequential numbered "
-    "sections (such as '## 1. ...', '## 2. ...', '## 3. ...' using Persian digits) and "
-    "separate every section with a horizontal divider line '---'. Even if only an audio file "
-    "is provided without written notes, you MUST organize the content into clear numbered "
-    "sections with descriptive headings and bullet points ('* ') for sub-items.\n"
-    "2. Use written notes/PDF (when provided) as the primary reference for headings, "
-    "structure, formulas, and exact spelling of technical terms.\n"
-    "3. Integrate all verbal explanations, examples, and reasoning from the lecture audio "
-    "directly under their corresponding numbered sections, rewriting spoken colloquial "
-    "speech into clean, concise academic Persian prose.\n"
-    "4. Do not omit any extra point or example mentioned in the audio that is missing from "
-    "the written notes; label such additions with [\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]. "
+    "1. COMPLETE & FAITHFUL TEXT (DO NOT SUMMARIZE OR CONDENSE): Include 100% of the "
+    "instructor's spoken words, explanations, introductions, transitions, and examples in "
+    "full detail. Do NOT summarize, shorten, paraphrase, or omit any sentence. Only add "
+    "proper punctuation and remove meaningless verbal hesitations (such as repeated 'آآآ' "
+    "or false starts).\n"
+    "2. NUMBERED SECTIONS & FLOWING PARAGRAPHS (MANDATORY): Start with a clear main session "
+    "title prefixed with '# '. Divide the full lecture text into logical, sequential "
+    "numbered sections ('## 1. ...', '## 2. ...', '## 3. ...' using Persian digits) "
+    "separated by '---'. Write the content under each numbered heading as full, cohesive, "
+    "flowing paragraphs—do NOT turn regular sentences into bullet-point lists ('* '). "
+    "Only use bullet points when the instructor explicitly enumerates short distinct "
+    "items (such as listing the four quadrants).\n"
+    "3. When written notes/PDF are also attached, align section headings with them and "
+    "integrate the full spoken explanation beneath each section.\n"
+    "4. If the audio includes extra explanations not present in attached written notes, "
+    "label them with [\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]. "
     "Mark anything the instructor emphasized for exams with [\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f]. "
-    "Remove filler words and repetitions; mark unclear audio as [\u0646\u0627\u0645\u0641\u0647\u0648\u0645].\n"
+    "If any word in the audio is unintelligible, do not guess—mark it as [\u0646\u0627\u0645\u0641\u0647\u0648\u0645].\n"
     + COMMON_FORMATTING_RULES
 )
 
@@ -211,6 +216,7 @@ def generate_content_with_retry(contents, max_retries=4):
             return client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=contents,
+                config=types.GenerateContentConfig(temperature=0.0),
             )
         except Exception as exc:
             last_exc = exc
