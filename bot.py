@@ -4,22 +4,42 @@ import time
 import shutil
 import tempfile
 import threading
+import urllib.request
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
 import gdown
 from google import genai
+from fpdf import FPDF
+import arabic_reshaper
+from bidi.algorithm import get_display
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 bot = telebot.TeleBot(BOT_TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Stores queued files and links per (chat_id, topic_thread_id)
+# Stores queued files/links and temporary bot status message IDs per (chat_id, thread_id)
 session_queues = {}
+status_message_ids = {}
 
 GDRIVE_URL_PATTERN = re.compile(r"https?://(?:drive|docs)\.google\.com/[^\s]+")
+
+FONT_DIR = tempfile.gettempdir()
+FONT_REGULAR_PATH = os.path.join(FONT_DIR, "Vazirmatn-Regular.ttf")
+FONT_BOLD_PATH = os.path.join(FONT_DIR, "Vazirmatn-Bold.ttf")
+
+FONT_URLS = {
+    FONT_REGULAR_PATH: [
+        "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Regular.ttf",
+        "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/ttf/Vazirmatn-Regular.ttf",
+    ],
+    FONT_BOLD_PATH: [
+        "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Bold.ttf",
+        "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/ttf/Vazirmatn-Bold.ttf",
+    ],
+}
 
 STUDY_NOTE_PROMPT = (
     "You are an expert academic assistant. Based strictly on the attached lecture "
@@ -35,7 +55,11 @@ STUDY_NOTE_PROMPT = (
     "emphasized for exams with [تأکید استاد].\n"
     "4. Remove filler words, off-topic remarks, and repetitions. If any part of the audio "
     "is unclear, do not guess—mark it as [نامفهوم].\n"
-    "5. Keep technical English terms alongside their Persian translations where appropriate."
+    "5. Keep technical English terms alongside their Persian translations where appropriate.\n"
+    "6. CRITICAL FORMATTING RULE: Never use LaTeX dollar delimiters ($ or $$) and never use "
+    "LaTeX commands (such as \\theta, \\frac, \\sqrt, \\cos, \\sin). Write all math formulas "
+    "and variables in clean plain Unicode text (for example: θ, α, β, π, √(x² + y²), "
+    "y / x, x², ≤, ≥, ≠, →, ×, ÷) so they render cleanly in Telegram without any $ signs."
 )
 
 
@@ -59,11 +83,284 @@ def get_topic_key(message):
     return (message.chat.id, message.message_thread_id)
 
 
-def send_to_topic(chat_id, thread_id, text):
+def delete_message_safe(chat_id, message_id):
+    try:
+        bot.delete_message(chat_id, message_id)
+    except Exception:
+        pass
+
+
+def schedule_delete(chat_id, message_id, delay=15):
+    timer = threading.Timer(delay, delete_message_safe, args=(chat_id, message_id))
+    timer.daemon = True
+    timer.start()
+
+
+def cleanup_status_messages(key):
+    chat_id, _ = key
+    msg_ids = status_message_ids.pop(key, [])
+    for mid in msg_ids:
+        delete_message_safe(chat_id, mid)
+
+
+def send_status(chat_id, thread_id, text, auto_delete_seconds=None):
+    key = (chat_id, thread_id)
+    cleanup_status_messages(key)
+    kwargs = {"message_thread_id": thread_id} if thread_id else {}
+    sent = bot.send_message(chat_id, text, **kwargs)
+    if auto_delete_seconds:
+        schedule_delete(chat_id, sent.message_id, delay=auto_delete_seconds)
+    else:
+        status_message_ids.setdefault(key, []).append(sent.message_id)
+    return sent
+
+
+def send_permanent_to_topic(chat_id, thread_id, text):
     kwargs = {"message_thread_id": thread_id} if thread_id else {}
     max_len = 4000
     for i in range(0, len(text), max_len):
         bot.send_message(chat_id, text[i : i + max_len], **kwargs)
+
+
+def clean_math_and_markdown(text):
+    # Replace \frac{a}{b} with (a)/(b)
+    for _ in range(3):
+        text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", text)
+
+    # Replace \sqrt{x} with √(x)
+    for _ in range(3):
+        text = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", text)
+
+    # Unwrap \text{...}, \mathrm{...}, \mathbf{...}
+    text = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]+)\}", r"\1", text)
+
+    latex_map = {
+        r"\theta": "θ",
+        r"\Theta": "Θ",
+        r"\alpha": "α",
+        r"\beta": "β",
+        r"\gamma": "γ",
+        r"\Gamma": "Γ",
+        r"\delta": "δ",
+        r"\Delta": "Δ",
+        r"\epsilon": "ε",
+        r"\varepsilon": "ε",
+        r"\pi": "π",
+        r"\Pi": "Π",
+        r"\sigma": "σ",
+        r"\Sigma": "Σ",
+        r"\omega": "ω",
+        r"\Omega": "Ω",
+        r"\lambda": "λ",
+        r"\mu": "μ",
+        r"\phi": "φ",
+        r"\varphi": "φ",
+        r"\rho": "ρ",
+        r"\tau": "τ",
+        r"\leq": "≤",
+        r"\le": "≤",
+        r"\geq": "≥",
+        r"\ge": "≥",
+        r"\neq": "≠",
+        r"\ne": "≠",
+        r"\approx": "≈",
+        r"\equiv": "≡",
+        r"\times": "×",
+        r"\div": "÷",
+        r"\pm": "±",
+        r"\mp": "∓",
+        r"\cdot": "·",
+        r"\infty": "∞",
+        r"\rightarrow": "→",
+        r"\to": "→",
+        r"\leftarrow": "←",
+        r"\leftrightarrow": "↔",
+        r"\Rightarrow": "⇒",
+        r"\Leftrightarrow": "⇔",
+        r"\in": "∈",
+        r"\notin": "∉",
+        r"\subset": "⊂",
+        r"\subseteq": "⊆",
+        r"\cup": "∪",
+        r"\cap": "∩",
+        r"\emptyset": "∅",
+        r"\forall": "∀",
+        r"\exists": "∃",
+        r"\partial": "∂",
+        r"\nabla": "∇",
+        r"\sum": "∑",
+        r"\prod": "∏",
+        r"\int": "∫",
+        r"\left": "",
+        r"\right": "",
+    }
+    for k, v in latex_map.items():
+        text = text.replace(k, v)
+
+    # Strip backslash from trig/log functions
+    text = re.sub(
+        r"\\(sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|sinh|cosh|tanh|log|ln|lim|exp)\b",
+        r"\1",
+        text,
+    )
+
+    # Convert common superscripts to Unicode
+    sup_map = {
+        "^{0}": "⁰",
+        "^0": "⁰",
+        "^{1}": "¹",
+        "^1": "¹",
+        "^{2}": "²",
+        "^2": "²",
+        "^{3}": "³",
+        "^3": "³",
+        "^{n}": "ⁿ",
+        "^n": "ⁿ",
+        "^{-1}": "⁻¹",
+    }
+    for k, v in sup_map.items():
+        text = text.replace(k, v)
+
+    # Remove all $ and $$ math delimiters
+    text = text.replace("$$", "").replace("$", "")
+
+    # Clean markdown bold/header markers so Telegram shows clean text
+    cleaned_lines = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            title = stripped.lstrip("#").strip()
+            cleaned_lines.append(f"📌 {title}" if title else "")
+        else:
+            line = line.replace("**", "")
+            cleaned_lines.append(line)
+
+    return "\n".join(cleaned_lines)
+
+
+def ensure_persian_fonts():
+    for path, urls in FONT_URLS.items():
+        if os.path.exists(path) and os.path.getsize(path) > 10000:
+            continue
+        for url in urls:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=20) as resp, open(path, "wb") as out:
+                    out.write(resp.read())
+                if os.path.exists(path) and os.path.getsize(path) > 10000:
+                    break
+            except Exception:
+                continue
+    return os.path.exists(FONT_REGULAR_PATH) and os.path.exists(FONT_BOLD_PATH)
+
+
+def to_rtl_visual(text):
+    reshaped = arabic_reshaper.reshape(text)
+    return get_display(reshaped)
+
+
+def wrap_rtl_line(pdf, logical_text, max_width):
+    if not logical_text.strip():
+        return [""]
+
+    words = logical_text.split(" ")
+    lines = []
+    current_words = []
+
+    for word in words:
+        candidate_words = current_words + [word]
+        candidate_str = " ".join(candidate_words)
+        if pdf.get_string_width(to_rtl_visual(candidate_str)) <= max_width:
+            current_words = candidate_words
+        else:
+            if current_words:
+                lines.append(" ".join(current_words))
+                current_words = []
+            # Handle single token wider than max_width
+            if pdf.get_string_width(to_rtl_visual(word)) <= max_width:
+                current_words = [word]
+            else:
+                chunk = ""
+                for ch in word:
+                    if pdf.get_string_width(to_rtl_visual(chunk + ch)) <= max_width:
+                        chunk += ch
+                    else:
+                        if chunk:
+                            lines.append(chunk)
+                        chunk = ch
+                if chunk:
+                    current_words = [chunk]
+
+    if current_words:
+        lines.append(" ".join(current_words))
+
+    return lines
+
+
+def generate_rtl_pdf(note_text, output_pdf_path):
+    if not ensure_persian_fonts():
+        raise RuntimeError("Failed to download Persian PDF font.")
+
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_margins(left=16, top=16, right=16)
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.add_font("Vazir", "", FONT_REGULAR_PATH)
+    pdf.add_font("Vazir", "B", FONT_BOLD_PATH)
+    pdf.add_page()
+
+    max_width = pdf.w - pdf.l_margin - pdf.r_margin
+    raw_lines = note_text.splitlines()
+
+    for idx, raw_line in enumerate(raw_lines):
+        stripped = raw_line.strip()
+
+        if not stripped:
+            pdf.ln(3)
+            continue
+
+        if stripped in ("---", "***", "___"):
+            pdf.ln(2)
+            y = pdf.get_y()
+            pdf.set_draw_color(180, 185, 195)
+            pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
+            pdf.ln(4)
+            continue
+
+        is_heading = False
+        if idx == 0 or stripped.startswith("📌"):
+            is_heading = True
+            clean_line = stripped.lstrip("📌").strip()
+        elif stripped.startswith(("* ", "- ")):
+            clean_line = "• " + stripped[2:].strip()
+        else:
+            clean_line = stripped
+
+        if is_heading:
+            pdf.ln(2)
+            pdf.set_font("Vazir", "B", size=13 if idx > 0 else 15)
+            pdf.set_text_color(20, 55, 110)
+            line_h = 8
+        else:
+            pdf.set_font("Vazir", "", size=11)
+            pdf.set_text_color(30, 30, 35)
+            line_h = 7
+
+        wrapped = wrap_rtl_line(pdf, clean_line, max_width)
+        for seg in wrapped:
+            visual_seg = to_rtl_visual(seg)
+            pdf.cell(
+                w=max_width,
+                h=line_h,
+                text=visual_seg,
+                align="R",
+                new_x="LMARGIN",
+                new_y="NEXT",
+            )
+
+        if is_heading:
+            pdf.ln(1.5)
+
+    pdf.output(output_pdf_path)
 
 
 def wait_until_file_active(uploaded_file):
@@ -75,21 +372,25 @@ def wait_until_file_active(uploaded_file):
 
 @bot.message_handler(commands=["start", "help"])
 def handle_help(message):
-    thread_id = message.message_thread_id
     help_text = (
         "Ready to build your lecture notes.\n\n"
         "1. Send session audio, PDF, note photos, or a public Google Drive link inside this lesson topic.\n"
-        "2. Send /build to combine all queued items into one structured Persian note.\n"
+        "2. Send /build to combine all queued items into one structured Persian note and RTL PDF.\n"
         "3. Send /clear to reset the current queue for this topic."
     )
-    send_to_topic(message.chat.id, thread_id, help_text)
+    send_status(message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=15)
 
 
 @bot.message_handler(commands=["clear"])
 def handle_clear(message):
     key = get_topic_key(message)
     session_queues.pop(key, None)
-    send_to_topic(message.chat.id, message.message_thread_id, "Queue cleared for this topic.")
+    send_status(
+        message.chat.id,
+        message.message_thread_id,
+        "Queue cleared for this topic.",
+        auto_delete_seconds=10,
+    )
 
 
 @bot.message_handler(content_types=["voice", "audio", "document", "photo"])
@@ -125,7 +426,7 @@ def handle_file(message):
         {"type": "telegram", "file_id": file_id, "ext": ext, "label": label}
     )
     count = len(session_queues[key])
-    send_to_topic(
+    send_status(
         message.chat.id,
         message.message_thread_id,
         f"Queued: {label} (Total in queue: {count}).\n"
@@ -149,7 +450,7 @@ def handle_text(message):
         )
 
     count = len(session_queues[key])
-    send_to_topic(
+    send_status(
         message.chat.id,
         message.message_thread_id,
         f"Queued: {len(urls)} Google Drive link(s) (Total in queue: {count}).\n"
@@ -164,14 +465,15 @@ def handle_build(message):
     items = session_queues.get(key, [])
 
     if not items:
-        send_to_topic(
+        send_status(
             message.chat.id,
             thread_id,
             "No files or links in queue for this topic. Send audio, PDF, photos, or a Google Drive link first.",
+            auto_delete_seconds=12,
         )
         return
 
-    send_to_topic(
+    send_status(
         message.chat.id,
         thread_id,
         f"Processing {len(items)} item(s) with Gemini. Please wait...",
@@ -197,10 +499,11 @@ def handle_build(message):
                     downloaded_path = None
 
                 if not downloaded_path or not os.path.exists(downloaded_path):
-                    send_to_topic(
+                    send_status(
                         message.chat.id,
                         thread_id,
                         "Error downloading from Google Drive. Make sure sharing is set to 'Anyone with the link'.",
+                        auto_delete_seconds=20,
                     )
                     return
 
@@ -213,10 +516,11 @@ def handle_build(message):
                     file_info = bot.get_file(item["file_id"])
                     downloaded = bot.download_file(file_info.file_path)
                 except Exception:
-                    send_to_topic(
+                    send_status(
                         message.chat.id,
                         thread_id,
                         f"Error downloading {item['label']}. Make sure direct Telegram files are under 20 MB, or send a Google Drive link instead.",
+                        auto_delete_seconds=20,
                     )
                     return
 
@@ -234,30 +538,40 @@ def handle_build(message):
             contents=[*uploaded_files, STUDY_NOTE_PROMPT],
         )
 
-        final_note = response.text or "No output generated."
-        send_to_topic(message.chat.id, thread_id, final_note)
+        raw_note = response.text or "No output generated."
+        final_note = clean_math_and_markdown(raw_note)
 
-        note_tmp = tempfile.NamedTemporaryFile(
-            delete=False, suffix=".txt", mode="w", encoding="utf-8"
-        )
-        note_tmp.write(final_note)
-        note_tmp.close()
-        local_paths.append(note_tmp.name)
+        # Delete temporary bot status messages before posting the final note and PDF
+        cleanup_status_messages(key)
 
+        send_permanent_to_topic(message.chat.id, thread_id, final_note)
+
+        pdf_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+        pdf_tmp.close()
+        local_paths.append(pdf_tmp.name)
+
+        generate_rtl_pdf(final_note, pdf_tmp.name)
+
+        first_line = next((ln.lstrip("📌").strip() for ln in final_note.splitlines() if ln.strip()), "Session Note")
         kwargs = {"message_thread_id": thread_id} if thread_id else {}
-        with open(note_tmp.name, "rb") as doc:
+        with open(pdf_tmp.name, "rb") as pdf_doc:
             bot.send_document(
                 message.chat.id,
-                doc,
-                visible_file_name="Session_Note.txt",
-                caption="Archived study note file",
+                pdf_doc,
+                visible_file_name="Session_Note.pdf",
+                caption=f"📄 {first_line[:180]}",
                 **kwargs,
             )
 
         session_queues.pop(key, None)
 
     except Exception as exc:
-        send_to_topic(message.chat.id, thread_id, f"Processing failed: {exc}")
+        send_status(
+            message.chat.id,
+            thread_id,
+            f"Processing failed: {exc}",
+            auto_delete_seconds=25,
+        )
 
     finally:
         for path in local_paths:
@@ -279,4 +593,4 @@ if __name__ == "__main__":
             bot.infinity_polling(timeout=30, long_polling_timeout=25)
         except Exception:
             time.sleep(5)
-            
+    
