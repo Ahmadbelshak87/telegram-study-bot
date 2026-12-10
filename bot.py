@@ -25,6 +25,7 @@ session_queues = {}
 status_message_ids = {}
 
 GDRIVE_URL_PATTERN = re.compile(r"https?://(?:drive|docs)\.google\.com/[^\s]+")
+NUMBERED_HEADING_PATTERN = re.compile(r"^[0-9\u06f0-\u06f9]+[\.\-\)]\s+")
 
 FONT_DIR = tempfile.gettempdir()
 FONT_REGULAR_PATH = os.path.join(FONT_DIR, "Vazirmatn-Regular.ttf")
@@ -46,17 +47,24 @@ STUDY_NOTE_PROMPT = (
     "audio, PDF, and/or handwritten note images for this single class session, write a "
     "complete, well-structured, ready-to-study lecture note in standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
-    "1. Use the written notes/PDF as the primary reference for headings, structure, "
-    "formulas, and exact spelling of technical terms.\n"
-    "2. Integrate all verbal explanations, examples, and reasoning from the lecture audio "
-    "directly under their corresponding sections.\n"
-    "3. Do not omit any extra point or example mentioned in the audio that is missing from "
-    "the written notes; label such additions with [نکته تکمیلی]. Mark anything the instructor "
-    "emphasized for exams with [تأکید استاد].\n"
-    "4. Remove filler words, off-topic remarks, and repetitions. If any part of the audio "
-    "is unclear, do not guess—mark it as [نامفهوم].\n"
-    "5. Keep technical English terms alongside their Persian translations where appropriate.\n"
-    "6. CRITICAL FORMATTING RULE: Never use LaTeX dollar delimiters ($ or $$) and never use "
+    "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a clear main session title "
+    "prefixed with '# '. Then divide the entire lecture into logical, sequential numbered "
+    "sections (such as '## 1. ...', '## 2. ...', '## 3. ...' using Persian digits) and "
+    "separate every section with a horizontal divider line '---'. Even if only an audio file "
+    "is provided without written notes, you MUST organize the content into clear numbered "
+    "sections with descriptive headings and bullet points ('* ') for sub-items.\n"
+    "2. Use written notes/PDF (when provided) as the primary reference for headings, "
+    "structure, formulas, and exact spelling of technical terms.\n"
+    "3. Integrate all verbal explanations, examples, and reasoning from the lecture audio "
+    "directly under their corresponding numbered sections, rewriting spoken colloquial "
+    "speech into clean, concise academic Persian prose.\n"
+    "4. Do not omit any extra point or example mentioned in the audio that is missing from "
+    "the written notes; label such additions with [\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]. "
+    "Mark anything the instructor emphasized for exams with [\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f].\n"
+    "5. Remove filler words, greetings, off-topic remarks, and repetitions. If any part of "
+    "the audio is unclear, do not guess—mark it as [\u0646\u0627\u0645\u0641\u0647\u0648\u0645].\n"
+    "6. Keep technical English terms alongside their Persian translations where appropriate.\n"
+    "7. CRITICAL FORMATTING RULE: Never use LaTeX dollar delimiters ($ or $$) and never use "
     "LaTeX commands (such as \\theta, \\frac, \\sqrt, \\cos, \\sin). Write all math formulas "
     "and variables in clean plain Unicode text (for example: θ, α, β, π, √(x² + y²), "
     "y / x, x², ≤, ≥, ≠, →, ×, ÷) so they render cleanly in Telegram without any $ signs."
@@ -224,16 +232,24 @@ def clean_math_and_markdown(text):
     # Remove all $ and $$ math delimiters
     text = text.replace("$$", "").replace("$", "")
 
-    # Clean markdown bold/header markers so Telegram shows clean text
+    # Clean markdown bold/header markers so Telegram shows clean numbered sections
     cleaned_lines = []
     for line in text.splitlines():
         stripped = line.lstrip()
         if stripped.startswith("#"):
-            title = stripped.lstrip("#").strip()
+            title = stripped.lstrip("#").strip().replace("**", "")
             cleaned_lines.append(f"📌 {title}" if title else "")
         else:
             line = line.replace("**", "")
-            cleaned_lines.append(line)
+            # Highlight standalone numbered section headings if model omitted '#'
+            if (
+                NUMBERED_HEADING_PATTERN.match(stripped)
+                and len(stripped) <= 95
+                and not stripped.endswith(".")
+            ):
+                cleaned_lines.append(f"📌 {stripped}")
+            else:
+                cleaned_lines.append(line)
 
     return "\n".join(cleaned_lines)
 
@@ -319,27 +335,34 @@ def generate_rtl_pdf(note_text, output_pdf_path):
             continue
 
         if stripped in ("---", "***", "___"):
-            pdf.ln(2)
+            pdf.ln(2.5)
             y = pdf.get_y()
             pdf.set_draw_color(180, 185, 195)
             pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
-            pdf.ln(4)
+            pdf.ln(4.5)
             continue
 
         is_heading = False
         if idx == 0 or stripped.startswith("📌"):
             is_heading = True
             clean_line = stripped.lstrip("📌").strip()
+        elif (
+            NUMBERED_HEADING_PATTERN.match(stripped)
+            and len(stripped) <= 95
+            and not stripped.endswith(".")
+        ):
+            is_heading = True
+            clean_line = stripped
         elif stripped.startswith(("* ", "- ")):
             clean_line = "• " + stripped[2:].strip()
         else:
             clean_line = stripped
 
         if is_heading:
-            pdf.ln(2)
+            pdf.ln(2.5)
             pdf.set_font("Vazir", "B", size=13 if idx > 0 else 15)
             pdf.set_text_color(20, 55, 110)
-            line_h = 8
+            line_h = 8.5
         else:
             pdf.set_font("Vazir", "", size=11)
             pdf.set_text_color(30, 30, 35)
@@ -593,4 +616,3 @@ if __name__ == "__main__":
             bot.infinity_polling(timeout=30, long_polling_timeout=25)
         except Exception:
             time.sleep(5)
-    
