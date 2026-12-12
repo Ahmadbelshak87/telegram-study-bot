@@ -2,9 +2,11 @@ import os
 import re
 import time
 import shutil
+import hashlib
 import tempfile
 import threading
 import urllib.request
+from collections import OrderedDict
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import telebot
 import gdown
@@ -25,6 +27,10 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 session_queues = {}
 status_message_ids = {}
 
+# Bounded deterministic cache: maps (file_hashes, task_label, model) -> final_output
+MAX_CACHE_ENTRIES = 20
+result_cache = OrderedDict()
+
 GDRIVE_URL_PATTERN = re.compile(r"https?://(?:drive|docs)\.google\.com/[^\s]+")
 NUMBERED_HEADING_PATTERN = re.compile(r"^[0-9\u06f0-\u06f9]+[\.\-\)]\s+")
 
@@ -43,39 +49,80 @@ FONT_URLS = {
     ],
 }
 
-COMMON_FORMATTING_RULES = (
-    "5. Keep technical English terms alongside their Persian translations where appropriate.\n"
-    "6. CRITICAL FORMATTING RULE: Never use LaTeX dollar delimiters ($ or $$) and never use "
-    "LaTeX commands (such as \\theta, \\frac, \\sqrt, \\cos, \\sin). Write all math formulas "
-    "and variables in clean plain Unicode text (for example: θ, α, β, π, √(x² + y²), "
-    "y / x, x², ≤, ≥, ≠, →, ×, ÷) so they render cleanly in Telegram without any $ signs."
+# Exact Persian bracket tags encoded via Unicode escapes
+TAG_EMPHASIS = "[\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f]"
+TAG_IMPORTANT = "[\u0646\u06a9\u062a\u0647 \u0645\u0647\u0645]"
+TAG_EXTRA = "[\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]"
+TAG_UNCLEAR = "[\u0646\u0627\u0645\u0641\u0647\u0648\u0645]"
+
+MATH_AND_SYMBOL_RULES = (
+    "CRITICAL MATH & ALGEBRAIC NOTATION RULES:\n"
+    "- NEVER spell out mathematical expressions, algebraic terms, variables, equations, "
+    "inequalities, coordinates, powers, fractions, or operators in Persian words.\n"
+    "- ALWAYS convert every spoken mathematical or algebraic phrase into clean symbolic "
+    "mathematical notation using Latin letters, Western digits, and Unicode math symbols.\n"
+    "- Examples of required conversions:\n"
+    "  * spoken '2 x minus 3 y equals 5' -> 2x - 3y = 5\n"
+    "  * spoken 'y equals x' -> y = x\n"
+    "  * spoken 'y equals minus x' -> y = -x\n"
+    "  * spoken 'x squared plus y squared equals r squared' -> x² + y² = r²\n"
+    "  * spoken 'square root of x squared plus y squared' -> √(x² + y²)\n"
+    "  * spoken 'y divided by x' -> y / x\n"
+    "  * spoken 'x greater than 0 and y less than 0' -> x > 0, y < 0\n"
+    "  * spoken 'R two' -> R²\n"
+    "  * spoken 'point x and y' -> (x, y)\n"
+    "  * spoken 'f of x' -> f(x)\n"
+    "- NEVER use LaTeX dollar delimiters ($ or $$) and NEVER use LaTeX commands "
+    "(such as \\theta, \\frac, \\sqrt, \\cos, \\sin). Use clean Unicode symbols directly: "
+    "θ, α, β, π, √(...), x², x³, ≤, ≥, ≠, ≈, ±, ×, ÷, →, ∞.\n"
 )
 
-STUDY_NOTE_PROMPT = (
-    "You are an expert academic transcriber and lecture editor. Based strictly on the "
-    "attached lecture audio, PDF, and/or handwritten note images for this single class "
-    "session, produce a complete, faithful, word-for-word structured lecture note in "
-    "standard Persian (Farsi).\n"
+TAGGING_RULES = (
+    "MANDATORY BRACKET TAGS:\n"
+    f"- Whenever the instructor emphasizes an exam point, warns students to pay attention, "
+    f"or repeats a key exam concept, place {TAG_EMPHASIS} immediately next to that sentence.\n"
+    f"- Whenever a crucial rule, theorem, formula, or key takeaway appears, mark it with {TAG_IMPORTANT}.\n"
+    f"- When written notes/PDF are also provided, label any extra spoken point missing from "
+    f"the written notes with {TAG_EXTRA}.\n"
+    f"- If a spoken word is genuinely unintelligible, do not guess—mark it as {TAG_UNCLEAR}.\n"
+)
+
+EXHAUSTIVE_SCAN_PROMPT = (
+    "You are a precision academic transcriber. Perform a complete, exhaustive, chronological "
+    "scan of the attached lecture audio and/or written materials from the very first second "
+    "to the very last second.\n"
     "Follow these rules strictly:\n"
-    "1. COMPLETE & FAITHFUL TEXT (DO NOT SUMMARIZE OR CONDENSE): Include 100% of the "
-    "instructor's spoken words, explanations, introductions, transitions, and examples in "
-    "full detail. Do NOT summarize, shorten, paraphrase, or omit any sentence. Only add "
-    "proper punctuation and remove meaningless verbal hesitations (such as repeated 'آآآ' "
-    "or false starts).\n"
-    "2. NUMBERED SECTIONS & FLOWING PARAGRAPHS (MANDATORY): Start with a clear main session "
-    "title prefixed with '# '. Divide the full lecture text into logical, sequential "
+    "1. FULL VERBATIM COVERAGE: Scan and write down 100% of the instructor's spoken "
+    "explanations, definitions, derivations, transitions, and examples in standard Persian "
+    "(Farsi). Do NOT skip, condense, summarize, or drop any part of the lecture. Only "
+    "fix punctuation and remove meaningless filler pauses.\n"
+    "2. If PDF/photo notes are also attached, capture their exact headings, formulas, and "
+    "technical spelling alongside the full spoken explanation.\n"
+    "3. Keep technical English terms alongside their Persian equivalents where mentioned.\n"
+    + TAGGING_RULES
+    + MATH_AND_SYMBOL_RULES
+)
+
+STUDY_NOTE_STRUCTURE_PROMPT = (
+    "You are an expert academic lecture editor. Below is the complete verbatim scan of a "
+    "single class session. Organize this exact material into a clean, ready-to-study "
+    "lecture note in standard Persian (Farsi).\n"
+    "Follow these rules strictly:\n"
+    "1. ZERO OMISSION (DO NOT SUMMARIZE): Preserve 100% of the facts, explanations, "
+    "examples, and sentences from the scanned text below. Do NOT shorten, drop, or skip "
+    "any content.\n"
+    "2. NUMBERED SECTIONS & FLOWING PARAGRAPHS (MANDATORY): Start with a clear main "
+    "session title prefixed with '# '. Divide the entire text into logical, sequential "
     "numbered sections ('## 1. ...', '## 2. ...', '## 3. ...' using Persian digits) "
-    "separated by '---'. Write the content under each numbered heading as full, cohesive, "
-    "flowing paragraphs—do NOT turn regular sentences into bullet-point lists ('* '). "
-    "Only use bullet points when the instructor explicitly enumerates short distinct "
-    "items (such as listing the four quadrants).\n"
-    "3. When written notes/PDF are also attached, align section headings with them and "
-    "integrate the full spoken explanation beneath each section.\n"
-    "4. If the audio includes extra explanations not present in attached written notes, "
-    "label them with [\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]. "
-    "Mark anything the instructor emphasized for exams with [\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f]. "
-    "If any word in the audio is unintelligible, do not guess—mark it as [\u0646\u0627\u0645\u0641\u0647\u0648\u0645].\n"
-    + COMMON_FORMATTING_RULES
+    "separated by '---'. Keep the body under each numbered heading as cohesive, flowing "
+    "paragraphs—do NOT turn normal prose into bullet lists ('* '). Use bullet points ONLY "
+    "when listing short explicit items (such as cases or four quadrants).\n"
+    "3. VERIFY & PRESERVE ALL BRACKET TAGS: Keep every bracket tag from the scan and "
+    "ensure no instructor emphasis or key takeaway is missing its tag.\n"
+    "4. VERIFY ALL ALGEBRAIC & MATH EXPRESSIONS: Scan every sentence and rewrite ANY "
+    "remaining spelled-out math phrase into symbolic algebraic notation.\n"
+    + TAGGING_RULES
+    + MATH_AND_SYMBOL_RULES
 )
 
 EXAM_SUMMARY_PROMPT = (
@@ -90,10 +137,10 @@ EXAM_SUMMARY_PROMPT = (
     "(c) Key Problem-Solving Steps & Examples, and (d) Exam Traps & Instructor Emphases.\n"
     "2. Keep every point brief, scannable, and bullet-pointed ('* ') so a student can review "
     "the entire session in 10 minutes before an exam.\n"
-    "3. Highlight every point the instructor emphasized for exams with [\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f] "
-    "and extra audio-only insights with [\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc].\n"
+    "3. Keep technical English terms alongside their Persian translations where appropriate.\n"
     "4. Do not invent information outside the provided materials.\n"
-    + COMMON_FORMATTING_RULES
+    + TAGGING_RULES
+    + MATH_AND_SYMBOL_RULES
 )
 
 PRACTICE_QUIZ_PROMPT = (
@@ -109,10 +156,10 @@ PRACTICE_QUIZ_PROMPT = (
     "questions testing deeper understanding and derivations).\n"
     "   - '## 3. ...' Complete Answer Key & Step-by-Step Explanations (provide the exact "
     "correct choice and a brief, clear explanation for every single question in sections 1 and 2).\n"
-    "2. Prioritize topics marked or emphasized by the instructor during the lecture.\n"
+    "2. Prioritize topics emphasized by the instructor during the lecture.\n"
     "3. Ensure every question is solvable strictly from the provided session materials.\n"
-    "4. Keep explanations clear and instructional.\n"
-    + COMMON_FORMATTING_RULES
+    "4. Keep technical English terms alongside their Persian translations where appropriate.\n"
+    + MATH_AND_SYMBOL_RULES
 )
 
 
@@ -134,6 +181,28 @@ def run_health_server():
 
 def get_topic_key(message):
     return (message.chat.id, message.message_thread_id)
+
+
+def compute_file_sha256(file_path):
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def cache_get(cache_key):
+    if cache_key in result_cache:
+        result_cache.move_to_end(cache_key)
+        return result_cache[cache_key]
+    return None
+
+
+def cache_set(cache_key, value):
+    result_cache[cache_key] = value
+    result_cache.move_to_end(cache_key)
+    while len(result_cache) > MAX_CACHE_ENTRIES:
+        result_cache.popitem(last=False)
 
 
 def delete_message_safe(chat_id, message_id):
@@ -193,6 +262,20 @@ def is_transient_api_error(exc):
     return any(marker in err_str for marker in transient_markers)
 
 
+def build_generation_config(strict_deterministic=True):
+    if strict_deterministic:
+        try:
+            return types.GenerateContentConfig(
+                temperature=0.0,
+                top_p=1.0,
+                top_k=1,
+                seed=42,
+            )
+        except Exception:
+            pass
+    return types.GenerateContentConfig(temperature=0.0)
+
+
 def upload_file_with_retry(file_path, max_retries=3):
     last_exc = None
     for attempt in range(max_retries):
@@ -210,16 +293,22 @@ def upload_file_with_retry(file_path, max_retries=3):
 
 def generate_content_with_retry(contents, max_retries=4):
     retry_delays = [5, 10, 15, 25]
+    strict_deterministic = True
     last_exc = None
+
     for attempt in range(max_retries):
         try:
             return client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=contents,
-                config=types.GenerateContentConfig(temperature=0.0),
+                config=build_generation_config(strict_deterministic),
             )
         except Exception as exc:
             last_exc = exc
+            err_upper = str(exc).upper()
+            if strict_deterministic and ("INVALID_ARGUMENT" in err_upper or "400" in err_upper):
+                strict_deterministic = False
+                continue
             if attempt < max_retries - 1 and is_transient_api_error(exc):
                 time.sleep(retry_delays[attempt])
                 continue
@@ -232,70 +321,70 @@ def clean_math_and_markdown(text):
     for _ in range(3):
         text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", text)
 
-    # Replace \sqrt{x} with √(x)
+    # Replace \sqrt{x} with Unicode square root
     for _ in range(3):
-        text = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", text)
+        text = re.sub(r"\\sqrt\{([^{}]+)\}", "\u221a(\\1)", text)
 
     # Unwrap \text{...}, \mathrm{...}, \mathbf{...}
     text = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]+)\}", r"\1", text)
 
     latex_map = {
-        r"\theta": "θ",
-        r"\Theta": "Θ",
-        r"\alpha": "α",
-        r"\beta": "β",
-        r"\gamma": "γ",
-        r"\Gamma": "Γ",
-        r"\delta": "δ",
-        r"\Delta": "Δ",
-        r"\epsilon": "ε",
-        r"\varepsilon": "ε",
-        r"\pi": "π",
-        r"\Pi": "Π",
-        r"\sigma": "σ",
-        r"\Sigma": "Σ",
-        r"\omega": "ω",
-        r"\Omega": "Ω",
-        r"\lambda": "λ",
-        r"\mu": "μ",
-        r"\phi": "φ",
-        r"\varphi": "φ",
-        r"\rho": "ρ",
-        r"\tau": "τ",
-        r"\leq": "≤",
-        r"\le": "≤",
-        r"\geq": "≥",
-        r"\ge": "≥",
-        r"\neq": "≠",
-        r"\ne": "≠",
-        r"\approx": "≈",
-        r"\equiv": "≡",
-        r"\times": "×",
-        r"\div": "÷",
-        r"\pm": "±",
-        r"\mp": "∓",
-        r"\cdot": "·",
-        r"\infty": "∞",
-        r"\rightarrow": "→",
-        r"\to": "→",
-        r"\leftarrow": "←",
-        r"\leftrightarrow": "↔",
-        r"\Rightarrow": "⇒",
-        r"\Leftrightarrow": "⇔",
-        r"\in": "∈",
-        r"\notin": "∉",
-        r"\subset": "⊂",
-        r"\subseteq": "⊆",
-        r"\cup": "∪",
-        r"\cap": "∩",
-        r"\emptyset": "∅",
-        r"\forall": "∀",
-        r"\exists": "∃",
-        r"\partial": "∂",
-        r"\nabla": "∇",
-        r"\sum": "∑",
-        r"\prod": "∏",
-        r"\int": "∫",
+        r"\theta": "\u03b8",
+        r"\Theta": "\u0398",
+        r"\alpha": "\u03b1",
+        r"\beta": "\u03b2",
+        r"\gamma": "\u03b3",
+        r"\Gamma": "\u0393",
+        r"\delta": "\u03b4",
+        r"\Delta": "\u0394",
+        r"\epsilon": "\u03b5",
+        r"\varepsilon": "\u03b5",
+        r"\pi": "\u03c0",
+        r"\Pi": "\u03a0",
+        r"\sigma": "\u03c3",
+        r"\Sigma": "\u03a3",
+        r"\omega": "\u03c9",
+        r"\Omega": "\u03a9",
+        r"\lambda": "\u03bb",
+        r"\mu": "\u03bc",
+        r"\phi": "\u03c6",
+        r"\varphi": "\u03c6",
+        r"\rho": "\u03c1",
+        r"\tau": "\u03c4",
+        r"\leq": "\u2264",
+        r"\le": "\u2264",
+        r"\geq": "\u2265",
+        r"\ge": "\u2265",
+        r"\neq": "\u2260",
+        r"\ne": "\u2260",
+        r"\approx": "\u2248",
+        r"\equiv": "\u2261",
+        r"\times": "\u00d7",
+        r"\div": "\u00f7",
+        r"\pm": "\u00b1",
+        r"\mp": "\u2213",
+        r"\cdot": "\u00b7",
+        r"\infty": "\u221e",
+        r"\rightarrow": "\u2192",
+        r"\to": "\u2192",
+        r"\leftarrow": "\u2190",
+        r"\leftrightarrow": "\u2194",
+        r"\Rightarrow": "\u21d2",
+        r"\Leftrightarrow": "\u21d4",
+        r"\in": "\u2208",
+        r"\notin": "\u2209",
+        r"\subset": "\u2282",
+        r"\subseteq": "\u2286",
+        r"\cup": "\u222a",
+        r"\cap": "\u2229",
+        r"\emptyset": "\u2205",
+        r"\forall": "\u2200",
+        r"\exists": "\u2203",
+        r"\partial": "\u2202",
+        r"\nabla": "\u2207",
+        r"\sum": "\u2211",
+        r"\prod": "\u220f",
+        r"\int": "\u222b",
         r"\left": "",
         r"\right": "",
     }
@@ -311,17 +400,17 @@ def clean_math_and_markdown(text):
 
     # Convert common superscripts to Unicode
     sup_map = {
-        "^{0}": "⁰",
-        "^0": "⁰",
-        "^{1}": "¹",
-        "^1": "¹",
-        "^{2}": "²",
-        "^2": "²",
-        "^{3}": "³",
-        "^3": "³",
-        "^{n}": "ⁿ",
-        "^n": "ⁿ",
-        "^{-1}": "⁻¹",
+        "^{0}": "\u2070",
+        "^0": "\u2070",
+        "^{1}": "\u00b9",
+        "^1": "\u00b9",
+        "^{2}": "\u00b2",
+        "^2": "\u00b2",
+        "^{3}": "\u00b3",
+        "^3": "\u00b3",
+        "^{n}": "\u207f",
+        "^n": "\u207f",
+        "^{-1}": "\u207b\u00b9",
     }
     for k, v in sup_map.items():
         text = text.replace(k, v)
@@ -335,7 +424,7 @@ def clean_math_and_markdown(text):
         stripped = line.lstrip()
         if stripped.startswith("#"):
             title = stripped.lstrip("#").strip().replace("**", "")
-            cleaned_lines.append(f"📌 {title}" if title else "")
+            cleaned_lines.append(f"\U0001f4cc {title}" if title else "")
         else:
             line = line.replace("**", "")
             if (
@@ -343,7 +432,7 @@ def clean_math_and_markdown(text):
                 and len(stripped) <= 95
                 and not stripped.endswith(".")
             ):
-                cleaned_lines.append(f"📌 {stripped}")
+                cleaned_lines.append(f"\U0001f4cc {stripped}")
             else:
                 cleaned_lines.append(line)
 
@@ -438,9 +527,9 @@ def generate_rtl_pdf(note_text, output_pdf_path):
             continue
 
         is_heading = False
-        if idx == 0 or stripped.startswith("📌"):
+        if idx == 0 or stripped.startswith("\U0001f4cc"):
             is_heading = True
-            clean_line = stripped.lstrip("📌").strip()
+            clean_line = stripped.lstrip("\U0001f4cc").strip()
         elif (
             NUMBERED_HEADING_PATTERN.match(stripped)
             and len(stripped) <= 95
@@ -449,7 +538,7 @@ def generate_rtl_pdf(note_text, output_pdf_path):
             is_heading = True
             clean_line = stripped
         elif stripped.startswith(("* ", "- ")):
-            clean_line = "• " + stripped[2:].strip()
+            clean_line = "\u2022 " + stripped[2:].strip()
         else:
             clean_line = stripped
 
@@ -488,7 +577,9 @@ def wait_until_file_active(uploaded_file):
     return uploaded_file
 
 
-def process_queued_session(message, prompt, task_label, pdf_filename):
+def process_queued_session(
+    message, prompt, task_label, pdf_filename, two_stage_scan=False
+):
     key = get_topic_key(message)
     thread_id = message.message_thread_id
     items = session_queues.get(key, [])
@@ -505,14 +596,16 @@ def process_queued_session(message, prompt, task_label, pdf_filename):
     send_status(
         message.chat.id,
         thread_id,
-        f"Processing {len(items)} item(s) for {task_label}. Please wait...",
+        f"Downloading and preparing {len(items)} item(s) for {task_label}. Please wait...",
     )
 
     local_paths = []
     temp_dirs = []
+    downloaded_file_paths = []
     uploaded_files = []
 
     try:
+        # Download all files first so we can hash their exact bytes for deterministic caching
         for item in items:
             if item.get("type") == "gdrive":
                 tmp_dir = tempfile.mkdtemp()
@@ -536,9 +629,7 @@ def process_queued_session(message, prompt, task_label, pdf_filename):
                     )
                     return
 
-                uploaded = upload_file_with_retry(downloaded_path)
-                uploaded_files.append(uploaded)
-
+                downloaded_file_paths.append(downloaded_path)
             else:
                 try:
                     file_info = bot.get_file(item["file_id"])
@@ -556,14 +647,53 @@ def process_queued_session(message, prompt, task_label, pdf_filename):
                 tmp.write(downloaded)
                 tmp.close()
                 local_paths.append(tmp.name)
+                downloaded_file_paths.append(tmp.name)
 
-                uploaded = upload_file_with_retry(tmp.name)
+        # Build content-based cache key for identical repeated runs
+        file_hashes = tuple(compute_file_sha256(p) for p in downloaded_file_paths)
+        cache_key = (file_hashes, task_label, GEMINI_MODEL)
+        cached_output = cache_get(cache_key)
+
+        if cached_output is not None:
+            final_output = cached_output
+        else:
+            for file_path in downloaded_file_paths:
+                uploaded = upload_file_with_retry(file_path)
                 uploaded_files.append(uploaded)
 
-        response = generate_content_with_retry([*uploaded_files, prompt])
+            if two_stage_scan:
+                send_status(
+                    message.chat.id,
+                    thread_id,
+                    f"Step 1/2: Exhaustively scanning {len(items)} item(s)...",
+                )
+                scan_response = generate_content_with_retry(
+                    [*uploaded_files, EXHAUSTIVE_SCAN_PROMPT]
+                )
+                scanned_text = scan_response.text or ""
 
-        raw_output = response.text or "No output generated."
-        final_output = clean_math_and_markdown(raw_output)
+                send_status(
+                    message.chat.id,
+                    thread_id,
+                    "Step 2/2: Structuring sections, tags, and math notation...",
+                )
+                structure_payload = (
+                    f"{prompt}\n\n"
+                    f"=== COMPLETE VERBATIM SCAN ===\n"
+                    f"{scanned_text}"
+                )
+                response = generate_content_with_retry([structure_payload])
+            else:
+                send_status(
+                    message.chat.id,
+                    thread_id,
+                    f"Processing {len(items)} item(s) for {task_label}. Please wait...",
+                )
+                response = generate_content_with_retry([*uploaded_files, prompt])
+
+            raw_output = response.text or "No output generated."
+            final_output = clean_math_and_markdown(raw_output)
+            cache_set(cache_key, final_output)
 
         # Delete temporary bot status messages before posting the final output and PDF
         cleanup_status_messages(key)
@@ -577,7 +707,11 @@ def process_queued_session(message, prompt, task_label, pdf_filename):
         generate_rtl_pdf(final_output, pdf_tmp.name)
 
         first_line = next(
-            (ln.lstrip("📌").strip() for ln in final_output.splitlines() if ln.strip()),
+            (
+                ln.lstrip("\U0001f4cc").strip()
+                for ln in final_output.splitlines()
+                if ln.strip()
+            ),
             task_label,
         )
         kwargs = {"message_thread_id": thread_id} if thread_id else {}
@@ -586,7 +720,7 @@ def process_queued_session(message, prompt, task_label, pdf_filename):
                 message.chat.id,
                 pdf_doc,
                 visible_file_name=pdf_filename,
-                caption=f"📄 {first_line[:180]}",
+                caption=f"\U0001f4c4 {first_line[:180]}",
                 **kwargs,
             )
 
@@ -618,12 +752,14 @@ def handle_help(message):
     help_text = (
         "Ready to build your lecture notes, exam summaries, and practice quizzes.\n\n"
         "1. Send session audio, PDF, note photos, or a public Google Drive link inside this lesson topic.\n"
-        "2. Send /build for a complete structured Persian lecture note + RTL PDF.\n"
+        "2. Send /build for a complete verbatim structured Persian lecture note + RTL PDF.\n"
         "3. Send /summary for a concise night-before-exam review + RTL PDF.\n"
         "4. Send /quiz for practice exam questions with answer key + RTL PDF.\n"
         "5. Send /clear to reset the current queue for this topic."
     )
-    send_status(message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=20)
+    send_status(
+        message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=20
+    )
 
 
 @bot.message_handler(commands=["clear"])
@@ -707,9 +843,10 @@ def handle_text(message):
 def handle_build(message):
     process_queued_session(
         message,
-        prompt=STUDY_NOTE_PROMPT,
+        prompt=STUDY_NOTE_STRUCTURE_PROMPT,
         task_label="full lecture note",
         pdf_filename="Session_Note.pdf",
+        two_stage_scan=True,
     )
 
 
@@ -720,6 +857,7 @@ def handle_summary(message):
         prompt=EXAM_SUMMARY_PROMPT,
         task_label="exam summary",
         pdf_filename="Exam_Summary.pdf",
+        two_stage_scan=False,
     )
 
 
@@ -730,6 +868,7 @@ def handle_quiz(message):
         prompt=PRACTICE_QUIZ_PROMPT,
         task_label="practice quiz",
         pdf_filename="Practice_Quiz.pdf",
+        two_stage_scan=False,
     )
 
 
