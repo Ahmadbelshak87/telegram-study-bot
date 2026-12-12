@@ -27,9 +27,12 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 session_queues = {}
 status_message_ids = {}
 
-# Bounded deterministic cache: maps (file_hashes, task_label, model) -> final_output
+# Bounded deterministic cache: maps (file_hashes, task_label, model, prompt_version) -> final_output
+PROMPT_VERSION = "v4_direct_autocontinue"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
+
+END_MARKER = "[[END_OF_LECTURE]]"
 
 GDRIVE_URL_PATTERN = re.compile(r"https?://(?:drive|docs)\.google\.com/[^\s]+")
 NUMBERED_HEADING_PATTERN = re.compile(r"^[0-9\u06f0-\u06f9]+[\.\-\)]\s+")
@@ -55,6 +58,14 @@ TAG_IMPORTANT = "[\u0646\u06a9\u062a\u0647 \u0645\u0647\u0645]"
 TAG_EXTRA = "[\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]"
 TAG_UNCLEAR = "[\u0646\u0627\u0645\u0641\u0647\u0648\u0645]"
 
+CONFIG_CANDIDATES = [
+    {"temperature": 0.0, "seed": 42, "max_output_tokens": 65536},
+    {"temperature": 0.0, "max_output_tokens": 65536},
+    {"temperature": 0.0, "max_output_tokens": 16384},
+    {"temperature": 0.0, "max_output_tokens": 8192},
+    {"temperature": 0.0},
+]
+
 MATH_AND_SYMBOL_RULES = (
     "CRITICAL MATH & ALGEBRAIC NOTATION RULES:\n"
     "- NEVER spell out mathematical expressions, algebraic terms, variables, equations, "
@@ -65,16 +76,16 @@ MATH_AND_SYMBOL_RULES = (
     "  * spoken '2 x minus 3 y equals 5' -> 2x - 3y = 5\n"
     "  * spoken 'y equals x' -> y = x\n"
     "  * spoken 'y equals minus x' -> y = -x\n"
-    "  * spoken 'x squared plus y squared equals r squared' -> x² + y² = r²\n"
-    "  * spoken 'square root of x squared plus y squared' -> √(x² + y²)\n"
+    "  * spoken 'x squared plus y squared equals r squared' -> x\u00b2 + y\u00b2 = r\u00b2\n"
+    "  * spoken 'square root of x squared plus y squared' -> \u221a(x\u00b2 + y\u00b2)\n"
     "  * spoken 'y divided by x' -> y / x\n"
     "  * spoken 'x greater than 0 and y less than 0' -> x > 0, y < 0\n"
-    "  * spoken 'R two' -> R²\n"
+    "  * spoken 'R two' -> R\u00b2\n"
     "  * spoken 'point x and y' -> (x, y)\n"
     "  * spoken 'f of x' -> f(x)\n"
     "- NEVER use LaTeX dollar delimiters ($ or $$) and NEVER use LaTeX commands "
     "(such as \\theta, \\frac, \\sqrt, \\cos, \\sin). Use clean Unicode symbols directly: "
-    "θ, α, β, π, √(...), x², x³, ≤, ≥, ≠, ≈, ±, ×, ÷, →, ∞.\n"
+    "\u03b8, \u03b1, \u03b2, \u03c0, \u221a(...), x\u00b2, x\u00b3, \u2264, \u2265, \u2260, \u2248, \u00b1, \u00d7, \u00f7, \u2192, \u221e.\n"
 )
 
 TAGGING_RULES = (
@@ -87,48 +98,37 @@ TAGGING_RULES = (
     f"- If a spoken word is genuinely unintelligible, do not guess—mark it as {TAG_UNCLEAR}.\n"
 )
 
-EXHAUSTIVE_SCAN_PROMPT = (
-    "You are a precision academic transcriber. Perform a complete, exhaustive, chronological "
-    "scan of the attached lecture audio and/or written materials from the very first second "
-    "to the very last second.\n"
-    "Follow these rules strictly:\n"
-    "1. FULL VERBATIM COVERAGE: Scan and write down 100% of the instructor's spoken "
-    "explanations, definitions, derivations, transitions, and examples in standard Persian "
-    "(Farsi). Do NOT skip, condense, summarize, or drop any part of the lecture. Only "
-    "fix punctuation and remove meaningless filler pauses.\n"
-    "2. If PDF/photo notes are also attached, capture their exact headings, formulas, and "
-    "technical spelling alongside the full spoken explanation.\n"
-    "3. Keep technical English terms alongside their Persian equivalents where mentioned.\n"
-    + TAGGING_RULES
-    + MATH_AND_SYMBOL_RULES
-)
-
-STUDY_NOTE_STRUCTURE_PROMPT = (
-    "You are an expert academic lecture editor. Below is the complete verbatim scan of a "
-    "single class session. Organize this exact material into a clean, ready-to-study "
+STUDY_NOTE_PROMPT = (
+    "You are an expert academic transcriber and lecture note author. Carefully scan the "
+    "ENTIRE attached lecture audio, PDF, and/or note images from the very first second "
+    "(00:00) to the very last second, and produce a complete, faithful, well-structured "
     "lecture note in standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
-    "1. ZERO OMISSION (DO NOT SUMMARIZE): Preserve 100% of the facts, explanations, "
-    "examples, and sentences from the scanned text below. Do NOT shorten, drop, or skip "
-    "any content.\n"
+    "1. FULL COVERAGE FROM START TO FINISH (ZERO OMISSION): Cover 100% of the lecture "
+    "chronologically until the instructor's closing words. Include every explanation, "
+    "definition, derivation, transition, and example in full detail. Do NOT summarize, "
+    "shorten, skip sections, or stop early. Only fix punctuation and remove meaningless "
+    "verbal hesitations or false starts.\n"
     "2. NUMBERED SECTIONS & FLOWING PARAGRAPHS (MANDATORY): Start with a clear main "
-    "session title prefixed with '# '. Divide the entire text into logical, sequential "
+    "session title prefixed with '# '. Divide the entire lecture into logical, sequential "
     "numbered sections ('## 1. ...', '## 2. ...', '## 3. ...' using Persian digits) "
-    "separated by '---'. Keep the body under each numbered heading as cohesive, flowing "
-    "paragraphs—do NOT turn normal prose into bullet lists ('* '). Use bullet points ONLY "
-    "when listing short explicit items (such as cases or four quadrants).\n"
-    "3. VERIFY & PRESERVE ALL BRACKET TAGS: Keep every bracket tag from the scan and "
-    "ensure no instructor emphasis or key takeaway is missing its tag.\n"
-    "4. VERIFY ALL ALGEBRAIC & MATH EXPRESSIONS: Scan every sentence and rewrite ANY "
-    "remaining spelled-out math phrase into symbolic algebraic notation.\n"
+    "separated by '---'. Write the body under each numbered heading as full, cohesive, "
+    "flowing paragraphs—do NOT turn regular sentences into bullet lists ('* '). Use "
+    "bullet points ONLY when the instructor explicitly enumerates short distinct items "
+    "(such as listing the four quadrants or cases).\n"
+    "3. When written notes/PDF are also attached, align headings and exact technical "
+    "spelling with them and integrate the complete spoken explanations underneath.\n"
+    "4. Keep technical English terms alongside their Persian equivalents where mentioned.\n"
     + TAGGING_RULES
     + MATH_AND_SYMBOL_RULES
+    + f"COMPLETION MARKER: ONLY after you have covered the entire lecture up to the "
+    f"very last second of the audio/materials, put {END_MARKER} on a separate final line.\n"
 )
 
 EXAM_SUMMARY_PROMPT = (
     "You are an expert academic tutor preparing a high-yield night-before-exam review sheet. "
-    "Based strictly on the attached lecture audio, PDF, and/or note images for this class "
-    "session, write a concise, structured exam summary in standard Persian (Farsi).\n"
+    "Based strictly on the ENTIRE attached lecture audio, PDF, and/or note images for this "
+    "class session, write a concise, structured exam summary in standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
     "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# ' "
     "(including the session topic). Divide the summary into clear numbered sections "
@@ -144,9 +144,9 @@ EXAM_SUMMARY_PROMPT = (
 )
 
 PRACTICE_QUIZ_PROMPT = (
-    "You are an expert university examiner. Based strictly on the attached lecture audio, "
-    "PDF, and/or note images for this class session, design a comprehensive practice exam "
-    "with a complete answer key in standard Persian (Farsi).\n"
+    "You are an expert university examiner. Based strictly on the ENTIRE attached lecture "
+    "audio, PDF, and/or note images for this class session, design a comprehensive practice "
+    "exam with a complete answer key in standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
     "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# '. "
     "Divide the output into three clearly numbered sections separated by '---':\n"
@@ -262,20 +262,6 @@ def is_transient_api_error(exc):
     return any(marker in err_str for marker in transient_markers)
 
 
-def build_generation_config(strict_deterministic=True):
-    if strict_deterministic:
-        try:
-            return types.GenerateContentConfig(
-                temperature=0.0,
-                top_p=1.0,
-                top_k=1,
-                seed=42,
-            )
-        except Exception:
-            pass
-    return types.GenerateContentConfig(temperature=0.0)
-
-
 def upload_file_with_retry(file_path, max_retries=3):
     last_exc = None
     for attempt in range(max_retries):
@@ -293,30 +279,109 @@ def upload_file_with_retry(file_path, max_retries=3):
 
 def generate_content_with_retry(contents, max_retries=4):
     retry_delays = [5, 10, 15, 25]
-    strict_deterministic = True
+    config_idx = 0
+    transient_attempts = 0
     last_exc = None
 
-    for attempt in range(max_retries):
+    while config_idx < len(CONFIG_CANDIDATES):
+        cfg_kwargs = CONFIG_CANDIDATES[config_idx]
+        try:
+            cfg = types.GenerateContentConfig(**cfg_kwargs)
+        except Exception:
+            config_idx += 1
+            continue
+
         try:
             return client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=contents,
-                config=build_generation_config(strict_deterministic),
+                config=cfg,
             )
         except Exception as exc:
             last_exc = exc
             err_upper = str(exc).upper()
-            if strict_deterministic and ("INVALID_ARGUMENT" in err_upper or "400" in err_upper):
-                strict_deterministic = False
+            if (
+                ("INVALID_ARGUMENT" in err_upper or "400" in err_upper)
+                and config_idx < len(CONFIG_CANDIDATES) - 1
+            ):
+                config_idx += 1
                 continue
-            if attempt < max_retries - 1 and is_transient_api_error(exc):
-                time.sleep(retry_delays[attempt])
+            if transient_attempts < max_retries - 1 and is_transient_api_error(exc):
+                time.sleep(retry_delays[transient_attempts])
+                transient_attempts += 1
                 continue
             raise
+
     raise last_exc
 
 
+def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_continuations=3):
+    first_resp = generate_content_with_retry([*uploaded_files, prompt])
+    first_text = (first_resp.text or "").strip()
+
+    if END_MARKER in first_text:
+        return first_text.replace(END_MARKER, "").strip(), True
+
+    accumulated = first_text
+    is_complete = False
+
+    for part_num in range(2, max_continuations + 2):
+        send_status(
+            chat_id,
+            thread_id,
+            f"Continuing full lecture scan (part {part_num})...",
+        )
+        tail_excerpt = accumulated[-700:] if len(accumulated) > 700 else accumulated
+        continuation_prompt = (
+            "You are continuing a complete chronological Persian lecture note for the "
+            "attached lecture audio and/or materials.\n"
+            "Your previous output ended at the following excerpt:\n"
+            "=== LAST EXCERPT ===\n"
+            f"{tail_excerpt}\n"
+            "=== END OF EXCERPT ===\n\n"
+            "INSTRUCTIONS:\n"
+            "1. Locate that exact point in the attached audio/materials and continue "
+            "immediately from the VERY NEXT spoken sentence through the end of the lecture.\n"
+            "2. Do NOT repeat any earlier heading or paragraph.\n"
+            "3. Continue the sequential Persian numbered sections ('## ...') separated by "
+            "'---', keeping full flowing paragraphs with zero summarizing.\n"
+            f"4. If the attached lecture actually has NO remaining content after the "
+            f"excerpt above, reply ONLY with {END_MARKER}.\n"
+            f"5. Otherwise write the remaining part in full and place {END_MARKER} on "
+            f"a separate final line once you reach the very last second of the audio.\n"
+            + TAGGING_RULES
+            + MATH_AND_SYMBOL_RULES
+        )
+
+        cont_resp = generate_content_with_retry([*uploaded_files, continuation_prompt])
+        cont_text = (cont_resp.text or "").strip()
+        has_end = END_MARKER in cont_text
+        cleaned_chunk = cont_text.replace(END_MARKER, "").strip()
+
+        if not cleaned_chunk:
+            if has_end:
+                is_complete = True
+            break
+
+        # Guard against duplicate block regeneration
+        probe = cleaned_chunk[:80]
+        if len(probe) >= 60 and probe in accumulated:
+            if has_end:
+                is_complete = True
+            break
+
+        accumulated = f"{accumulated}\n\n{cleaned_chunk}" if accumulated else cleaned_chunk
+        if has_end:
+            is_complete = True
+            break
+
+    return accumulated.strip(), is_complete
+
+
 def clean_math_and_markdown(text):
+    # Ensure completion marker never leaks into output
+    text = text.replace(END_MARKER, "")
+
     # Replace \frac{a}{b} with (a)/(b)
     for _ in range(3):
         text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", text)
@@ -436,7 +501,7 @@ def clean_math_and_markdown(text):
             else:
                 cleaned_lines.append(line)
 
-    return "\n".join(cleaned_lines)
+    return "\n".join(cleaned_lines).strip()
 
 
 def ensure_persian_fonts():
@@ -578,7 +643,7 @@ def wait_until_file_active(uploaded_file):
 
 
 def process_queued_session(
-    message, prompt, task_label, pdf_filename, two_stage_scan=False
+    message, prompt, task_label, pdf_filename, use_continuation=False
 ):
     key = get_topic_key(message)
     thread_id = message.message_thread_id
@@ -651,7 +716,7 @@ def process_queued_session(
 
         # Build content-based cache key for identical repeated runs
         file_hashes = tuple(compute_file_sha256(p) for p in downloaded_file_paths)
-        cache_key = (file_hashes, task_label, GEMINI_MODEL)
+        cache_key = (file_hashes, task_label, GEMINI_MODEL, PROMPT_VERSION)
         cached_output = cache_get(cache_key)
 
         if cached_output is not None:
@@ -661,39 +726,27 @@ def process_queued_session(
                 uploaded = upload_file_with_retry(file_path)
                 uploaded_files.append(uploaded)
 
-            if two_stage_scan:
-                send_status(
-                    message.chat.id,
-                    thread_id,
-                    f"Step 1/2: Exhaustively scanning {len(items)} item(s)...",
-                )
-                scan_response = generate_content_with_retry(
-                    [*uploaded_files, EXHAUSTIVE_SCAN_PROMPT]
-                )
-                scanned_text = scan_response.text or ""
+            send_status(
+                message.chat.id,
+                thread_id,
+                f"Processing {len(items)} item(s) for {task_label}. Please wait...",
+            )
 
-                send_status(
+            if use_continuation:
+                raw_output, is_complete = generate_complete_note(
+                    uploaded_files,
+                    prompt,
                     message.chat.id,
                     thread_id,
-                    "Step 2/2: Structuring sections, tags, and math notation...",
                 )
-                structure_payload = (
-                    f"{prompt}\n\n"
-                    f"=== COMPLETE VERBATIM SCAN ===\n"
-                    f"{scanned_text}"
-                )
-                response = generate_content_with_retry([structure_payload])
             else:
-                send_status(
-                    message.chat.id,
-                    thread_id,
-                    f"Processing {len(items)} item(s) for {task_label}. Please wait...",
-                )
                 response = generate_content_with_retry([*uploaded_files, prompt])
+                raw_output = response.text or "No output generated."
+                is_complete = bool(response.text)
 
-            raw_output = response.text or "No output generated."
-            final_output = clean_math_and_markdown(raw_output)
-            cache_set(cache_key, final_output)
+            final_output = clean_math_and_markdown(raw_output or "No output generated.")
+            if is_complete and final_output:
+                cache_set(cache_key, final_output)
 
         # Delete temporary bot status messages before posting the final output and PDF
         cleanup_status_messages(key)
@@ -843,10 +896,10 @@ def handle_text(message):
 def handle_build(message):
     process_queued_session(
         message,
-        prompt=STUDY_NOTE_STRUCTURE_PROMPT,
+        prompt=STUDY_NOTE_PROMPT,
         task_label="full lecture note",
         pdf_filename="Session_Note.pdf",
-        two_stage_scan=True,
+        use_continuation=True,
     )
 
 
@@ -857,7 +910,7 @@ def handle_summary(message):
         prompt=EXAM_SUMMARY_PROMPT,
         task_label="exam summary",
         pdf_filename="Exam_Summary.pdf",
-        two_stage_scan=False,
+        use_continuation=False,
     )
 
 
@@ -868,7 +921,7 @@ def handle_quiz(message):
         prompt=PRACTICE_QUIZ_PROMPT,
         task_label="practice quiz",
         pdf_filename="Practice_Quiz.pdf",
-        two_stage_scan=False,
+        use_continuation=False,
     )
 
 
