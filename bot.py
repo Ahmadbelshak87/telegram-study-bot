@@ -32,8 +32,9 @@ DEFAULT_MODEL_CHAIN = [
 bot = telebot.TeleBot(BOT_TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Stores queued files/links and temporary bot status message IDs per (chat_id, thread_id)
+# Stores queued files/links, pending command states, and temporary status message IDs per (chat_id, thread_id)
 session_queues = {}
+pending_actions = {}
 status_message_ids = {}
 
 # Bounded deterministic cache: maps (file_hashes, task_label, models, prompt_version) -> final_output
@@ -179,6 +180,30 @@ PRACTICE_QUIZ_PROMPT = (
     "4. Keep technical English terms alongside their Persian translations where appropriate.\n"
     + MATH_AND_SYMBOL_RULES
 )
+
+TASKS = {
+    "build": {
+        "prompt": STUDY_NOTE_PROMPT,
+        "task_label": "جزوه کامل جلسه",
+        "pdf_filename": "Session_Note.pdf",
+        "use_continuation": True,
+        "wait_prompt": "فایل (ویس، PDF، عکس) یا لینک گوگل درایو مد نظرت رو ارسال کن تا ازش جزوه کامل بسازم 📥",
+    },
+    "summary": {
+        "prompt": EXAM_SUMMARY_PROMPT,
+        "task_label": "خلاصه شب امتحان",
+        "pdf_filename": "Exam_Summary.pdf",
+        "use_continuation": False,
+        "wait_prompt": "فایل (ویس، PDF، عکس) یا لینک گوگل درایو مد نظرت رو ارسال کن تا ازش خلاصه شب امتحان بسازم 📥",
+    },
+    "quiz": {
+        "prompt": PRACTICE_QUIZ_PROMPT,
+        "task_label": "آزمون تمرینی",
+        "pdf_filename": "Practice_Quiz.pdf",
+        "use_continuation": False,
+        "wait_prompt": "فایل (ویس، PDF، عکس) یا لینک گوگل درایو مد نظرت رو ارسال کن تا ازش آزمون تمرینی بسازم 📥",
+    },
+}
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -396,7 +421,6 @@ def generate_content_with_retry(contents):
                 last_exc = exc
                 err_upper = str(exc).upper()
 
-                # Try simpler config if parameter like seed/max_output_tokens is rejected
                 if (
                     ("INVALID_ARGUMENT" in err_upper or "400" in err_upper)
                     and config_idx < len(CONFIG_CANDIDATES) - 1
@@ -404,7 +428,6 @@ def generate_content_with_retry(contents):
                     config_idx += 1
                     continue
 
-                # If quota/permission/not-found on a non-final model, switch to next backup fast
                 if not is_last_model and is_quota_or_unavailable_model_error(exc):
                     print(f"[StudyBot] Switching from {model_name} to next backup model...")
                     break
@@ -891,6 +914,29 @@ def process_queued_session(
                 pass
 
 
+def trigger_or_arm_task(message, task_key):
+    key = get_topic_key(message)
+    task = TASKS[task_key]
+    items = session_queues.get(key, [])
+
+    if items:
+        pending_actions.pop(key, None)
+        process_queued_session(
+            message,
+            prompt=task["prompt"],
+            task_label=task["task_label"],
+            pdf_filename=task["pdf_filename"],
+            use_continuation=task["use_continuation"],
+        )
+    else:
+        pending_actions[key] = task_key
+        send_status(
+            message.chat.id,
+            message.message_thread_id,
+            task["wait_prompt"],
+        )
+
+
 @bot.message_handler(commands=["menu"])
 def handle_menu(message):
     delete_message_safe(message.chat.id, message.message_id)
@@ -905,8 +951,8 @@ def handle_menu(message):
 def handle_help(message):
     help_text = (
         "آماده ساخت جزوه، خلاصه شب امتحان و آزمون تمرینی هستم.\n\n"
-        "۱. ویس، PDF، عکس جزوه یا لینک عمومی Google Drive را در همین تاپیک بفرست.\n"
-        "۲. از منوی دکمه‌های پایین صفحه (یا دستورهای /build ،/summary و /quiz) خروجی بگیر.\n"
+        "۱. از منوی پایین دکمه دلخواهت (جزوه، خلاصه یا آزمون) را بزن و بعد فایل یا لینک گوگل درایو را بفرست تا بلافاصله شروع شود.\n"
+        "۲. اگر چند فایل را می‌خواهی با هم ترکیب کنی، اول فایل‌ها را بفرست و در آخر دکمه را بزن.\n"
         "۳. هر زمان منوی پایین بسته شد، دستور /menu را بفرست."
     )
     send_status(
@@ -918,45 +964,28 @@ def handle_help(message):
 def handle_clear(message):
     key = get_topic_key(message)
     session_queues.pop(key, None)
+    pending_actions.pop(key, None)
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "صف فایل‌های این تاپیک پاک شد.",
+        "صف فایل‌ها و دستور در حال انتظار این تاپیک پاک شد.",
         auto_delete_seconds=10,
     )
 
 
 @bot.message_handler(commands=["build"])
 def handle_build(message):
-    process_queued_session(
-        message,
-        prompt=STUDY_NOTE_PROMPT,
-        task_label="جزوه کامل جلسه",
-        pdf_filename="Session_Note.pdf",
-        use_continuation=True,
-    )
+    trigger_or_arm_task(message, "build")
 
 
 @bot.message_handler(commands=["summary"])
 def handle_summary(message):
-    process_queued_session(
-        message,
-        prompt=EXAM_SUMMARY_PROMPT,
-        task_label="خلاصه شب امتحان",
-        pdf_filename="Exam_Summary.pdf",
-        use_continuation=False,
-    )
+    trigger_or_arm_task(message, "summary")
 
 
 @bot.message_handler(commands=["quiz"])
 def handle_quiz(message):
-    process_queued_session(
-        message,
-        prompt=PRACTICE_QUIZ_PROMPT,
-        task_label="آزمون تمرینی",
-        pdf_filename="Practice_Quiz.pdf",
-        use_continuation=False,
-    )
+    trigger_or_arm_task(message, "quiz")
 
 
 @bot.message_handler(
@@ -1010,6 +1039,19 @@ def handle_file(message):
     session_queues.setdefault(key, []).append(
         {"type": "telegram", "file_id": file_id, "ext": ext, "label": label}
     )
+
+    pending_task_key = pending_actions.pop(key, None)
+    if pending_task_key and pending_task_key in TASKS:
+        task = TASKS[pending_task_key]
+        process_queued_session(
+            message,
+            prompt=task["prompt"],
+            task_label=task["task_label"],
+            pdf_filename=task["pdf_filename"],
+            use_continuation=task["use_continuation"],
+        )
+        return
+
     count = len(session_queues[key])
     send_status(
         message.chat.id,
@@ -1033,6 +1075,18 @@ def handle_text(message):
         session_queues.setdefault(key, []).append(
             {"type": "gdrive", "url": url, "label": "Google Drive link"}
         )
+
+    pending_task_key = pending_actions.pop(key, None)
+    if pending_task_key and pending_task_key in TASKS:
+        task = TASKS[pending_task_key]
+        process_queued_session(
+            message,
+            prompt=task["prompt"],
+            task_label=task["task_label"],
+            pdf_filename=task["pdf_filename"],
+            use_continuation=task["use_continuation"],
+        )
+        return
 
     count = len(session_queues[key])
     send_status(
