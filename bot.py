@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import shutil
 import hashlib
@@ -18,7 +19,15 @@ from bidi.algorithm import get_display
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+# 4-model priority chain (strongest -> most reliable fallback)
+# Can also be overridden anytime via GEMINI_MODELS env var (comma-separated)
+DEFAULT_MODEL_CHAIN = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+]
 
 bot = telebot.TeleBot(BOT_TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -27,12 +36,21 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 session_queues = {}
 status_message_ids = {}
 
-# Bounded deterministic cache: maps (file_hashes, task_label, model, prompt_version) -> final_output
-PROMPT_VERSION = "v4_direct_autocontinue"
+# Bounded deterministic cache: maps (file_hashes, task_label, models, prompt_version) -> final_output
+PROMPT_VERSION = "v6_4model_chain_menu"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
 END_MARKER = "[[END_OF_LECTURE]]"
+
+# Bottom Reply Keyboard button labels
+BTN_BUILD = "📝 ساخت جزوه کامل"
+BTN_SUMMARY = "⚡ خلاصه شب امتحان"
+BTN_QUIZ = "🎯 ساخت آزمون تمرینی"
+BTN_CLEAR = "🗑 پاک کردن صف"
+BTN_HELP = "❓ راهنما"
+
+MENU_BUTTONS = {BTN_BUILD, BTN_SUMMARY, BTN_QUIZ, BTN_CLEAR, BTN_HELP}
 
 GDRIVE_URL_PATTERN = re.compile(r"https?://(?:drive|docs)\.google\.com/[^\s]+")
 NUMBERED_HEADING_PATTERN = re.compile(r"^[0-9\u06f0-\u06f9]+[\.\-\)]\s+")
@@ -179,6 +197,72 @@ def run_health_server():
     server.serve_forever()
 
 
+def get_model_chain():
+    raw = os.environ.get("GEMINI_MODELS", "").strip()
+    if raw:
+        models = [m.strip() for m in raw.split(",") if m.strip()]
+        if models:
+            return models
+    return list(DEFAULT_MODEL_CHAIN)
+
+
+def build_main_menu_markup(styled=True):
+    if styled:
+        rows = [
+            [{"text": BTN_BUILD, "style": "success"}],
+            [{"text": BTN_SUMMARY, "style": "primary"}, {"text": BTN_QUIZ}],
+            [{"text": BTN_CLEAR}, {"text": BTN_HELP}],
+        ]
+    else:
+        rows = [
+            [{"text": BTN_BUILD}],
+            [{"text": BTN_SUMMARY}, {"text": BTN_QUIZ}],
+            [{"text": BTN_CLEAR}, {"text": BTN_HELP}],
+        ]
+    payload = {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def send_message_with_menu(chat_id, thread_id, text):
+    kwargs = {"message_thread_id": thread_id} if thread_id else {}
+    try:
+        return bot.send_message(
+            chat_id, text, reply_markup=build_main_menu_markup(styled=True), **kwargs
+        )
+    except Exception:
+        return bot.send_message(
+            chat_id, text, reply_markup=build_main_menu_markup(styled=False), **kwargs
+        )
+
+
+def send_document_with_menu(chat_id, thread_id, pdf_path, visible_name, caption):
+    kwargs = {"message_thread_id": thread_id} if thread_id else {}
+    try:
+        with open(pdf_path, "rb") as pdf_doc:
+            return bot.send_document(
+                chat_id,
+                pdf_doc,
+                visible_file_name=visible_name,
+                caption=caption,
+                reply_markup=build_main_menu_markup(styled=True),
+                **kwargs,
+            )
+    except Exception:
+        with open(pdf_path, "rb") as pdf_doc:
+            return bot.send_document(
+                chat_id,
+                pdf_doc,
+                visible_file_name=visible_name,
+                caption=caption,
+                reply_markup=build_main_menu_markup(styled=False),
+                **kwargs,
+            )
+
+
 def get_topic_key(message):
     return (message.chat.id, message.message_thread_id)
 
@@ -228,8 +312,7 @@ def cleanup_status_messages(key):
 def send_status(chat_id, thread_id, text, auto_delete_seconds=None):
     key = (chat_id, thread_id)
     cleanup_status_messages(key)
-    kwargs = {"message_thread_id": thread_id} if thread_id else {}
-    sent = bot.send_message(chat_id, text, **kwargs)
+    sent = send_message_with_menu(chat_id, thread_id, text)
     if auto_delete_seconds:
         schedule_delete(chat_id, sent.message_id, delay=auto_delete_seconds)
     else:
@@ -262,6 +345,12 @@ def is_transient_api_error(exc):
     return any(marker in err_str for marker in transient_markers)
 
 
+def is_quota_or_unavailable_model_error(exc):
+    err_str = str(exc).upper()
+    markers = ("429", "RESOURCE_EXHAUSTED", "403", "404", "NOT_FOUND", "PERMISSION_DENIED")
+    return any(marker in err_str for marker in markers)
+
+
 def upload_file_with_retry(file_path, max_retries=3):
     last_exc = None
     for attempt in range(max_retries):
@@ -277,40 +366,56 @@ def upload_file_with_retry(file_path, max_retries=3):
     raise last_exc
 
 
-def generate_content_with_retry(contents, max_retries=4):
-    retry_delays = [5, 10, 15, 25]
-    config_idx = 0
-    transient_attempts = 0
+def generate_content_with_retry(contents):
+    models = get_model_chain()
     last_exc = None
 
-    while config_idx < len(CONFIG_CANDIDATES):
-        cfg_kwargs = CONFIG_CANDIDATES[config_idx]
-        try:
-            cfg = types.GenerateContentConfig(**cfg_kwargs)
-        except Exception:
-            config_idx += 1
-            continue
+    for idx, model_name in enumerate(models):
+        is_last_model = idx == len(models) - 1
+        retry_delays = [5, 10, 15] if is_last_model else [3]
+        config_idx = 0
+        transient_attempts = 0
 
-        try:
-            return client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=cfg,
-            )
-        except Exception as exc:
-            last_exc = exc
-            err_upper = str(exc).upper()
-            if (
-                ("INVALID_ARGUMENT" in err_upper or "400" in err_upper)
-                and config_idx < len(CONFIG_CANDIDATES) - 1
-            ):
+        while config_idx < len(CONFIG_CANDIDATES):
+            cfg_kwargs = CONFIG_CANDIDATES[config_idx]
+            try:
+                cfg = types.GenerateContentConfig(**cfg_kwargs)
+            except Exception:
                 config_idx += 1
                 continue
-            if transient_attempts < max_retries - 1 and is_transient_api_error(exc):
-                time.sleep(retry_delays[transient_attempts])
-                transient_attempts += 1
-                continue
-            raise
+
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=cfg,
+                )
+                print(f"[StudyBot] Generated successfully with model: {model_name}")
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                err_upper = str(exc).upper()
+
+                # Try simpler config if parameter like seed/max_output_tokens is rejected
+                if (
+                    ("INVALID_ARGUMENT" in err_upper or "400" in err_upper)
+                    and config_idx < len(CONFIG_CANDIDATES) - 1
+                ):
+                    config_idx += 1
+                    continue
+
+                # If quota/permission/not-found on a non-final model, switch to next backup fast
+                if not is_last_model and is_quota_or_unavailable_model_error(exc):
+                    print(f"[StudyBot] Switching from {model_name} to next backup model...")
+                    break
+
+                if transient_attempts < len(retry_delays) and is_transient_api_error(exc):
+                    time.sleep(retry_delays[transient_attempts])
+                    transient_attempts += 1
+                    continue
+
+                print(f"[StudyBot] Model {model_name} failed, trying next backup...")
+                break
 
     raise last_exc
 
@@ -329,7 +434,7 @@ def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_conti
         send_status(
             chat_id,
             thread_id,
-            f"Continuing full lecture scan (part {part_num})...",
+            f"در حال تکمیل پایش بخش {part_num} ویس...",
         )
         tail_excerpt = accumulated[-700:] if len(accumulated) > 700 else accumulated
         continuation_prompt = (
@@ -363,7 +468,6 @@ def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_conti
                 is_complete = True
             break
 
-        # Guard against duplicate block regeneration
         probe = cleaned_chunk[:80]
         if len(probe) >= 60 and probe in accumulated:
             if has_end:
@@ -379,18 +483,14 @@ def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_conti
 
 
 def clean_math_and_markdown(text):
-    # Ensure completion marker never leaks into output
     text = text.replace(END_MARKER, "")
 
-    # Replace \frac{a}{b} with (a)/(b)
     for _ in range(3):
         text = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", text)
 
-    # Replace \sqrt{x} with Unicode square root
     for _ in range(3):
         text = re.sub(r"\\sqrt\{([^{}]+)\}", "\u221a(\\1)", text)
 
-    # Unwrap \text{...}, \mathrm{...}, \mathbf{...}
     text = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]+)\}", r"\1", text)
 
     latex_map = {
@@ -456,14 +556,12 @@ def clean_math_and_markdown(text):
     for k, v in latex_map.items():
         text = text.replace(k, v)
 
-    # Strip backslash from trig/log functions
     text = re.sub(
         r"\\(sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|sinh|cosh|tanh|log|ln|lim|exp)\b",
         r"\1",
         text,
     )
 
-    # Convert common superscripts to Unicode
     sup_map = {
         "^{0}": "\u2070",
         "^0": "\u2070",
@@ -480,10 +578,8 @@ def clean_math_and_markdown(text):
     for k, v in sup_map.items():
         text = text.replace(k, v)
 
-    # Remove all $ and $$ math delimiters
     text = text.replace("$$", "").replace("$", "")
 
-    # Clean markdown bold/header markers so Telegram shows clean numbered sections
     cleaned_lines = []
     for line in text.splitlines():
         stripped = line.lstrip()
@@ -653,7 +749,7 @@ def process_queued_session(
         send_status(
             message.chat.id,
             thread_id,
-            "No files or links in queue for this topic. Send audio, PDF, photos, or a Google Drive link first.",
+            "هیچ فایل یا لینکی در صف این تاپیک نیست. اول ویس، PDF، عکس یا لینک Google Drive بفرست.",
             auto_delete_seconds=12,
         )
         return
@@ -661,7 +757,7 @@ def process_queued_session(
     send_status(
         message.chat.id,
         thread_id,
-        f"Downloading and preparing {len(items)} item(s) for {task_label}. Please wait...",
+        f"در حال دانلود و آماده‌سازی {len(items)} مورد برای {task_label}...",
     )
 
     local_paths = []
@@ -670,7 +766,6 @@ def process_queued_session(
     uploaded_files = []
 
     try:
-        # Download all files first so we can hash their exact bytes for deterministic caching
         for item in items:
             if item.get("type") == "gdrive":
                 tmp_dir = tempfile.mkdtemp()
@@ -689,7 +784,7 @@ def process_queued_session(
                     send_status(
                         message.chat.id,
                         thread_id,
-                        "Error downloading from Google Drive. Make sure sharing is set to 'Anyone with the link'.",
+                        "خطا در دانلود از Google Drive. مطمئن شو دسترسی فایل روی Anyone with the link باشد.",
                         auto_delete_seconds=20,
                     )
                     return
@@ -703,7 +798,7 @@ def process_queued_session(
                     send_status(
                         message.chat.id,
                         thread_id,
-                        f"Error downloading {item['label']}. Make sure direct Telegram files are under 20 MB, or send a Google Drive link instead.",
+                        f"خطا در دانلود {item['label']}. فایل مستقیم تلگرام باید زیر ۲۰ مگابایت باشد، در غیر این صورت لینک Google Drive بفرست.",
                         auto_delete_seconds=20,
                     )
                     return
@@ -714,9 +809,8 @@ def process_queued_session(
                 local_paths.append(tmp.name)
                 downloaded_file_paths.append(tmp.name)
 
-        # Build content-based cache key for identical repeated runs
         file_hashes = tuple(compute_file_sha256(p) for p in downloaded_file_paths)
-        cache_key = (file_hashes, task_label, GEMINI_MODEL, PROMPT_VERSION)
+        cache_key = (file_hashes, task_label, tuple(get_model_chain()), PROMPT_VERSION)
         cached_output = cache_get(cache_key)
 
         if cached_output is not None:
@@ -729,7 +823,7 @@ def process_queued_session(
             send_status(
                 message.chat.id,
                 thread_id,
-                f"Processing {len(items)} item(s) for {task_label}. Please wait...",
+                f"در حال پردازش {len(items)} مورد با هوش مصنوعی برای {task_label}...",
             )
 
             if use_continuation:
@@ -748,7 +842,6 @@ def process_queued_session(
             if is_complete and final_output:
                 cache_set(cache_key, final_output)
 
-        # Delete temporary bot status messages before posting the final output and PDF
         cleanup_status_messages(key)
 
         send_permanent_to_topic(message.chat.id, thread_id, final_output)
@@ -767,15 +860,13 @@ def process_queued_session(
             ),
             task_label,
         )
-        kwargs = {"message_thread_id": thread_id} if thread_id else {}
-        with open(pdf_tmp.name, "rb") as pdf_doc:
-            bot.send_document(
-                message.chat.id,
-                pdf_doc,
-                visible_file_name=pdf_filename,
-                caption=f"\U0001f4c4 {first_line[:180]}",
-                **kwargs,
-            )
+        send_document_with_menu(
+            message.chat.id,
+            thread_id,
+            pdf_tmp.name,
+            pdf_filename,
+            f"\U0001f4c4 {first_line[:180]}",
+        )
 
         session_queues.pop(key, None)
 
@@ -783,7 +874,7 @@ def process_queued_session(
         send_status(
             message.chat.id,
             thread_id,
-            f"Processing failed: {exc}",
+            f"خطا در پردازش: {exc}",
             auto_delete_seconds=25,
         )
 
@@ -800,15 +891,23 @@ def process_queued_session(
                 pass
 
 
+@bot.message_handler(commands=["menu"])
+def handle_menu(message):
+    delete_message_safe(message.chat.id, message.message_id)
+    send_message_with_menu(
+        message.chat.id,
+        message.message_thread_id,
+        "منوی دکمه‌های ربات در پایین صفحه فعال شد 👇",
+    )
+
+
 @bot.message_handler(commands=["start", "help"])
 def handle_help(message):
     help_text = (
-        "Ready to build your lecture notes, exam summaries, and practice quizzes.\n\n"
-        "1. Send session audio, PDF, note photos, or a public Google Drive link inside this lesson topic.\n"
-        "2. Send /build for a complete verbatim structured Persian lecture note + RTL PDF.\n"
-        "3. Send /summary for a concise night-before-exam review + RTL PDF.\n"
-        "4. Send /quiz for practice exam questions with answer key + RTL PDF.\n"
-        "5. Send /clear to reset the current queue for this topic."
+        "آماده ساخت جزوه، خلاصه شب امتحان و آزمون تمرینی هستم.\n\n"
+        "۱. ویس، PDF، عکس جزوه یا لینک عمومی Google Drive را در همین تاپیک بفرست.\n"
+        "۲. از منوی دکمه‌های پایین صفحه (یا دستورهای /build ،/summary و /quiz) خروجی بگیر.\n"
+        "۳. هر زمان منوی پایین بسته شد، دستور /menu را بفرست."
     )
     send_status(
         message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=20
@@ -822,9 +921,61 @@ def handle_clear(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "Queue cleared for this topic.",
+        "صف فایل‌های این تاپیک پاک شد.",
         auto_delete_seconds=10,
     )
+
+
+@bot.message_handler(commands=["build"])
+def handle_build(message):
+    process_queued_session(
+        message,
+        prompt=STUDY_NOTE_PROMPT,
+        task_label="جزوه کامل جلسه",
+        pdf_filename="Session_Note.pdf",
+        use_continuation=True,
+    )
+
+
+@bot.message_handler(commands=["summary"])
+def handle_summary(message):
+    process_queued_session(
+        message,
+        prompt=EXAM_SUMMARY_PROMPT,
+        task_label="خلاصه شب امتحان",
+        pdf_filename="Exam_Summary.pdf",
+        use_continuation=False,
+    )
+
+
+@bot.message_handler(commands=["quiz"])
+def handle_quiz(message):
+    process_queued_session(
+        message,
+        prompt=PRACTICE_QUIZ_PROMPT,
+        task_label="آزمون تمرینی",
+        pdf_filename="Practice_Quiz.pdf",
+        use_continuation=False,
+    )
+
+
+@bot.message_handler(
+    func=lambda m: bool(m.text) and m.text.strip() in MENU_BUTTONS,
+    content_types=["text"],
+)
+def handle_menu_button(message):
+    text = message.text.strip()
+    delete_message_safe(message.chat.id, message.message_id)
+    if text == BTN_BUILD:
+        handle_build(message)
+    elif text == BTN_SUMMARY:
+        handle_summary(message)
+    elif text == BTN_QUIZ:
+        handle_quiz(message)
+    elif text == BTN_CLEAR:
+        handle_clear(message)
+    elif text == BTN_HELP:
+        handle_help(message)
 
 
 @bot.message_handler(content_types=["voice", "audio", "document", "photo"])
@@ -863,8 +1014,8 @@ def handle_file(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        f"Queued: {label} (Total in queue: {count}).\n"
-        "Send more files/links or tap /build, /summary, or /quiz.",
+        f"به صف اضافه شد: {label} (تعداد در صف: {count}).\n"
+        "فایل بعدی را بفرست یا از منوی پایین دکمه ساخت جزوه، خلاصه یا آزمون را بزن.",
     )
 
 
@@ -887,41 +1038,8 @@ def handle_text(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        f"Queued: {len(urls)} Google Drive link(s) (Total in queue: {count}).\n"
-        "Send more files/links or tap /build, /summary, or /quiz.",
-    )
-
-
-@bot.message_handler(commands=["build"])
-def handle_build(message):
-    process_queued_session(
-        message,
-        prompt=STUDY_NOTE_PROMPT,
-        task_label="full lecture note",
-        pdf_filename="Session_Note.pdf",
-        use_continuation=True,
-    )
-
-
-@bot.message_handler(commands=["summary"])
-def handle_summary(message):
-    process_queued_session(
-        message,
-        prompt=EXAM_SUMMARY_PROMPT,
-        task_label="exam summary",
-        pdf_filename="Exam_Summary.pdf",
-        use_continuation=False,
-    )
-
-
-@bot.message_handler(commands=["quiz"])
-def handle_quiz(message):
-    process_queued_session(
-        message,
-        prompt=PRACTICE_QUIZ_PROMPT,
-        task_label="practice quiz",
-        pdf_filename="Practice_Quiz.pdf",
-        use_continuation=False,
+        f"به صف اضافه شد: {len(urls)} لینک Google Drive (تعداد در صف: {count}).\n"
+        "فایل بعدی را بفرست یا از منوی پایین دکمه ساخت جزوه، خلاصه یا آزمون را بزن.",
     )
 
 
