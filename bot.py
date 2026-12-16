@@ -7,8 +7,10 @@ import hashlib
 import tempfile
 import threading
 import urllib.request
+from urllib.parse import urlparse
 from collections import OrderedDict
 from http.server import HTTPServer, BaseHTTPRequestHandler
+import requests
 import telebot
 import gdown
 from google import genai
@@ -21,7 +23,6 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
 # 4-model priority chain (strongest -> most reliable fallback)
-# Can also be overridden anytime via GEMINI_MODELS env var (comma-separated)
 DEFAULT_MODEL_CHAIN = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
@@ -39,8 +40,8 @@ pending_format = {}
 status_message_ids = {}
 processing_topics = set()
 
-# Bounded deterministic cache: maps (file_hashes, task_label, models, prompt_version) -> final_output
-PROMPT_VERSION = "v6_4model_chain_menu"
+# Bounded deterministic cache
+PROMPT_VERSION = "v7_faryan_direct_support"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
@@ -71,7 +72,11 @@ MENU_BUTTONS = {
     BTN_BACK,
 }
 
-GDRIVE_URL_PATTERN = re.compile(r"https?://(?:drive|docs)\.google\.com/[^\s]+")
+URL_PATTERN = re.compile(r"https?://[^\s]+")
+FARYAN_PLAY_PATTERN = re.compile(
+    r"https?://(?:www\.)?faryan\.cloud/play/([a-zA-Z0-9\-_]+)"
+)
+DIRECT_MEDIA_EXTS = (".mp4", ".mp3", ".ogg", ".wav", ".m4a", ".webm", ".pdf")
 NUMBERED_HEADING_PATTERN = re.compile(r"^[0-9\u06f0-\u06f9]+[\.\-\)]\s+")
 
 FONT_DIR = tempfile.gettempdir()
@@ -244,6 +249,81 @@ def get_model_chain():
         if models:
             return models
     return list(DEFAULT_MODEL_CHAIN)
+
+
+def classify_and_normalize_url(raw_url):
+    clean_url = raw_url.rstrip(".,;:!?)\"'")
+    parsed = urlparse(clean_url)
+    host = (parsed.netloc or "").lower()
+    path_lower = (parsed.path or "").lower()
+
+    # 1. Google Drive / Docs links
+    if "drive.google.com" in host or "docs.google.com" in host:
+        return {
+            "type": "gdrive",
+            "url": clean_url,
+            "label": "Google Drive link",
+        }
+
+    # 2. Faryan BigBlueButton playback URL -> auto-convert to direct webcams.mp4 audio stream
+    match = FARYAN_PLAY_PATTERN.match(clean_url)
+    if match:
+        meeting_id = match.group(1)
+        direct_audio_url = f"https://faryan.cloud/presentation/{meeting_id}/video/webcams.mp4"
+        return {
+            "type": "direct_url",
+            "url": direct_audio_url,
+            "ext": ".mp4",
+            "label": "Faryan Class Audio",
+        }
+
+    # 3. Direct media/document URLs (including faryan.cloud/presentation/.../webcams.mp4)
+    if any(path_lower.endswith(ext) for ext in DIRECT_MEDIA_EXTS):
+        ext = os.path.splitext(path_lower)[1] or ".mp4"
+        return {
+            "type": "direct_url",
+            "url": clean_url,
+            "ext": ext,
+            "label": "Direct Media Link",
+        }
+
+    return None
+
+
+def download_direct_stream_to_temp(url, ext):
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://faryan.cloud/",
+    }
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
+    tmp_path = tmp.name
+    tmp.close()
+
+    try:
+        with requests.get(url, headers=headers, stream=True, timeout=(15, 180)) as resp:
+            resp.raise_for_status()
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" in content_type:
+                raise ValueError("Server returned an HTML login/error page instead of media.")
+
+            total_bytes = 0
+            with open(tmp_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=131072):
+                    if chunk:
+                        f.write(chunk)
+                        total_bytes += len(chunk)
+
+        if total_bytes < 5000:
+            raise ValueError("Downloaded file is empty or too small.")
+
+        return tmp_path
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def build_main_menu_markup(styled=True):
@@ -840,7 +920,7 @@ def process_queued_session(
         send_status(
             message.chat.id,
             thread_id,
-            "هیچ فایل یا لینکی در صف این تاپیک نیست. اول ویس، PDF، عکس یا لینک Google Drive بفرست.",
+            "هیچ فایل یا لینکی در صف این تاپیک نیست. اول ویس، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان بفرست.",
             auto_delete_seconds=12,
             markup_builder=build_format_menu_markup,
         )
@@ -855,7 +935,6 @@ def process_queued_session(
     uploaded_files = []
 
     try:
-        # Fast-path: if current queued items already have hashes and output is cached, skip re-downloading
         cached_output = None
         if all(item.get("sha256") for item in items):
             known_hashes = tuple(item["sha256"] for item in items)
@@ -879,7 +958,9 @@ def process_queued_session(
             )
 
             for item in list(items):
-                if item.get("type") == "gdrive":
+                item_type = item.get("type")
+
+                if item_type == "gdrive":
                     tmp_dir = tempfile.mkdtemp()
                     temp_dirs.append(tmp_dir)
                     try:
@@ -893,7 +974,6 @@ def process_queued_session(
                         downloaded_path = None
 
                     if not downloaded_path or not os.path.exists(downloaded_path):
-                        # Remove broken link so it does not block subsequent attempts
                         if item in session_queues.get(key, []):
                             session_queues[key].remove(item)
                         send_status(
@@ -907,6 +987,28 @@ def process_queued_session(
 
                     item["sha256"] = compute_file_sha256(downloaded_path)
                     downloaded_file_paths.append(downloaded_path)
+
+                elif item_type == "direct_url":
+                    try:
+                        downloaded_path = download_direct_stream_to_temp(
+                            item["url"], item.get("ext", ".mp4")
+                        )
+                    except Exception as dl_err:
+                        if item in session_queues.get(key, []):
+                            session_queues[key].remove(item)
+                        send_status(
+                            message.chat.id,
+                            thread_id,
+                            f"خطا در دانلود مستقیم از لینک سایت ({dl_err}). اگر سرور روی آی‌پی ایران قفل بود، فایل را دانلود کن و لینک Google Drive بده.",
+                            auto_delete_seconds=25,
+                            markup_builder=build_format_menu_markup,
+                        )
+                        return
+
+                    local_paths.append(downloaded_path)
+                    item["sha256"] = compute_file_sha256(downloaded_path)
+                    downloaded_file_paths.append(downloaded_path)
+
                 else:
                     try:
                         file_info = bot.get_file(item["file_id"])
@@ -966,7 +1068,6 @@ def process_queued_session(
 
         cleanup_status_messages(key)
 
-        # Stay in the format submenu and keep session_queues[key] intact for switching formats
         if output_format == "text":
             send_permanent_to_topic(
                 message.chat.id,
@@ -1069,7 +1170,7 @@ def handle_format_selection(message, output_format):
         send_status(
             message.chat.id,
             message.message_thread_id,
-            f"فایل (ویس، PDF، عکس) یا لینک گوگل درایو مد نظرت رو ارسال کن تا برات به {format_text} ({task['task_label']}) تبدیلش کنم 📥",
+            f"فایل، لینک Google Drive یا لینک کلاس فاریان (faryan.cloud/play/...) رو بفرست تا برات به {format_text} ({task['task_label']}) تبدیلش کنم 📥",
             markup_builder=build_format_menu_markup,
         )
 
@@ -1096,7 +1197,7 @@ def handle_new_note(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "لینک گوگل درایو یا فایل جدید (ویس، PDF، عکس) رو بفرست و بعد از منوی پایین «تبدیل به متن» یا «تبدیل به PDF» رو انتخاب کن 📥",
+        "لینک کلاس فاریان، لینک Google Drive یا فایل جدید رو بفرست و بعد «تبدیل به متن» یا «تبدیل به PDF» رو بزن 📥",
         markup_builder=build_format_menu_markup,
     )
 
@@ -1140,9 +1241,8 @@ def handle_help(message):
     help_text = (
         "آماده ساخت جزوه، خلاصه شب امتحان و آزمون تمرینی هستم.\n\n"
         "۱. از منوی پایین دکمه دلخواهت (جزوه، خلاصه یا آزمون) را بزن تا منوی «تبدیل به متن» و «تبدیل به PDF» باز شود.\n"
-        "۲. فایل یا لینک را بفرست و روش خروجی را بزن؛ بعد از دریافت خروجی در همان منو می‌مانی و می‌توانی با یک کلیک روش دوم را هم برای همان فایل بگیری.\n"
-        "۳. هر وقت خواستی فایل یا لینک جدیدی بدهی، دکمه «🆕 ساخت جزوه جدید» را بزن.\n"
-        "۴. هر زمان منوی پایین بسته شد، دستور /menu را بفرست."
+        "۲. لینک صفحه کلاس فاریان (faryan.cloud/play/...)، لینک Google Drive یا فایل ویس/PDF را بفرست.\n"
+        "۳. بعد از گرفتن خروجی در همان منو می‌مانی و با یک کلیک می‌توانی روش دوم را هم بگیری؛ برای فایل بعدی «🆕 ساخت جزوه جدید» را بزن."
     )
     send_status(
         message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=20
@@ -1274,28 +1374,35 @@ def handle_file(message):
     content_types=["text"],
 )
 def handle_text(message):
-    urls = GDRIVE_URL_PATTERN.findall(message.text)
-    if not urls:
+    raw_urls = URL_PATTERN.findall(message.text)
+    if not raw_urls:
+        return
+
+    items_to_add = []
+    for raw_url in raw_urls:
+        parsed_item = classify_and_normalize_url(raw_url)
+        if parsed_item:
+            items_to_add.append(parsed_item)
+
+    if not items_to_add:
         return
 
     key = get_topic_key(message)
-    for url in urls:
-        session_queues.setdefault(key, []).append(
-            {"type": "gdrive", "url": url, "label": "Google Drive link"}
-        )
+    session_queues.setdefault(key, []).extend(items_to_add)
 
     if run_if_pending(message, key):
         return
 
     count = len(session_queues[key])
+    first_label = items_to_add[0]["label"]
     if key in active_task:
         status_text = (
-            f"لینک Google Drive دریافت شد (تعداد در صف: {count}) ✅\n"
+            f"لینک دریافت شد ({first_label} - تعداد در صف: {count}) ✅\n"
             f"حالا از منوی پایین «{BTN_FORMAT_TEXT}» یا «{BTN_FORMAT_PDF}» رو بزن."
         )
     else:
         status_text = (
-            f"به صف اضافه شد: {len(urls)} لینک Google Drive (تعداد در صف: {count}).\n"
+            f"به صف اضافه شد: {len(items_to_add)} لینک (تعداد در صف: {count}).\n"
             "فایل بعدی را بفرست یا از منوی پایین دکمه ساخت جزوه، خلاصه یا آزمون را بزن."
         )
 
