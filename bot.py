@@ -36,12 +36,13 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 # Per-topic state stores keyed by (chat_id, thread_id)
 session_queues = {}
 active_task = {}
-pending_format = {}
 status_message_ids = {}
 processing_topics = set()
+topic_run_id = {}
+session_message_history = {}
 
 # Bounded deterministic cache
-PROMPT_VERSION = "v8_video_and_board_notes"
+PROMPT_VERSION = "v10_manual_trigger_and_cancel"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
@@ -51,8 +52,12 @@ END_MARKER = "[[END_OF_LECTURE]]"
 BTN_BUILD = "📝 ساخت جزوه کامل"
 BTN_SUMMARY = "⚡ خلاصه شب امتحان"
 BTN_QUIZ = "🎯 ساخت آزمون تمرینی"
-BTN_CLEAR = "🗑 پاک کردن صف"
+BTN_CLEAR = "🗑 پاک کردن"
 BTN_HELP = "❓ راهنما"
+
+# Clear Submenu button labels
+BTN_CLEAR_QUEUE = "🗑 پاک کردن صف"
+BTN_CLEAR_ALL = "🧹 پاک کردن همه"
 
 # Output Format Submenu button labels
 BTN_FORMAT_TEXT = "📝 تبدیل به متن"
@@ -66,11 +71,22 @@ MENU_BUTTONS = {
     BTN_QUIZ,
     BTN_CLEAR,
     BTN_HELP,
+}
+
+CLEAR_MENU_BUTTONS = {
+    BTN_CLEAR_QUEUE,
+    BTN_CLEAR_ALL,
+    BTN_BACK,
+}
+
+FORMAT_MENU_BUTTONS = {
     BTN_FORMAT_TEXT,
     BTN_FORMAT_PDF,
     BTN_NEW_NOTE,
     BTN_BACK,
 }
+
+ALL_MENU_BUTTONS = MENU_BUTTONS.union(CLEAR_MENU_BUTTONS).union(FORMAT_MENU_BUTTONS)
 
 URL_PATTERN = re.compile(r"https?://[^\s]+")
 FARYAN_PLAY_PATTERN = re.compile(
@@ -259,13 +275,21 @@ def get_model_chain():
     return list(DEFAULT_MODEL_CHAIN)
 
 
+def cancel_active_job(key):
+    topic_run_id[key] = topic_run_id.get(key, 0) + 1
+    processing_topics.discard(key)
+
+
+def is_job_cancelled(key, run_id):
+    return topic_run_id.get(key) != run_id
+
+
 def classify_and_normalize_url(raw_url):
     clean_url = raw_url.rstrip(".,;:!?)\"'")
     parsed = urlparse(clean_url)
     host = (parsed.netloc or "").lower()
     path_lower = (parsed.path or "").lower()
 
-    # 1. Google Drive / Docs links
     if "drive.google.com" in host or "docs.google.com" in host:
         return {
             "type": "gdrive",
@@ -273,7 +297,6 @@ def classify_and_normalize_url(raw_url):
             "label": "Google Drive link",
         }
 
-    # 2. Faryan BigBlueButton playback URL -> auto-convert to direct webcams.mp4 audio stream
     match = FARYAN_PLAY_PATTERN.match(clean_url)
     if match:
         meeting_id = match.group(1)
@@ -285,7 +308,6 @@ def classify_and_normalize_url(raw_url):
             "label": "Faryan Class Audio",
         }
 
-    # 3. Direct media/document URLs (including faryan.cloud/presentation/.../webcams.mp4)
     if any(path_lower.endswith(ext) for ext in DIRECT_MEDIA_EXTS):
         ext = os.path.splitext(path_lower)[1] or ".mp4"
         return {
@@ -298,7 +320,7 @@ def classify_and_normalize_url(raw_url):
     return None
 
 
-def download_direct_stream_to_temp(url, ext):
+def download_direct_stream_to_temp(url, ext, key=None, run_id=None):
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -320,6 +342,8 @@ def download_direct_stream_to_temp(url, ext):
             total_bytes = 0
             with open(tmp_path, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=131072):
+                    if key is not None and run_id is not None and is_job_cancelled(key, run_id):
+                        raise InterruptedError("Cancelled by user.")
                     if chunk:
                         f.write(chunk)
                         total_bytes += len(chunk)
@@ -346,6 +370,29 @@ def build_main_menu_markup(styled=True):
             [{"text": BTN_BUILD}],
             [{"text": BTN_SUMMARY}, {"text": BTN_QUIZ}],
             [{"text": BTN_CLEAR}, {"text": BTN_HELP}],
+        ]
+    payload = {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def build_clear_menu_markup(styled=True):
+    if styled:
+        rows = [
+            [
+                {"text": BTN_CLEAR_QUEUE, "style": "warning"},
+                {"text": BTN_CLEAR_ALL, "style": "danger"},
+            ],
+            [{"text": BTN_BACK}],
+        ]
+    else:
+        rows = [
+            [{"text": BTN_CLEAR_QUEUE}],
+            [{"text": BTN_CLEAR_ALL}],
+            [{"text": BTN_BACK}],
         ]
     payload = {
         "keyboard": rows,
@@ -383,25 +430,42 @@ def get_active_markup_builder(key):
     return build_format_menu_markup if key in active_task else build_main_menu_markup
 
 
-def send_message_with_menu(chat_id, thread_id, text, markup_builder=build_main_menu_markup):
+def record_history_id(key, message_obj):
+    if not message_obj:
+        return
+    session_message_history.setdefault(key, set()).add(message_obj.message_id)
+
+
+def send_message_with_menu(
+    chat_id, thread_id, text, markup_builder=build_main_menu_markup, record_history=True
+):
     kwargs = {"message_thread_id": thread_id} if thread_id else {}
     try:
-        return bot.send_message(
+        sent = bot.send_message(
             chat_id, text, reply_markup=markup_builder(styled=True), **kwargs
         )
     except Exception:
-        return bot.send_message(
+        sent = bot.send_message(
             chat_id, text, reply_markup=markup_builder(styled=False), **kwargs
         )
+    if record_history and sent:
+        record_history_id((chat_id, thread_id), sent)
+    return sent
 
 
 def send_document_with_menu(
-    chat_id, thread_id, pdf_path, visible_name, caption, markup_builder=build_format_menu_markup
+    chat_id,
+    thread_id,
+    pdf_path,
+    visible_name,
+    caption,
+    markup_builder=build_format_menu_markup,
+    record_history=True,
 ):
     kwargs = {"message_thread_id": thread_id} if thread_id else {}
     try:
         with open(pdf_path, "rb") as pdf_doc:
-            return bot.send_document(
+            sent = bot.send_document(
                 chat_id,
                 pdf_doc,
                 visible_file_name=visible_name,
@@ -411,7 +475,7 @@ def send_document_with_menu(
             )
     except Exception:
         with open(pdf_path, "rb") as pdf_doc:
-            return bot.send_document(
+            sent = bot.send_document(
                 chat_id,
                 pdf_doc,
                 visible_file_name=visible_name,
@@ -419,6 +483,9 @@ def send_document_with_menu(
                 reply_markup=markup_builder(styled=False),
                 **kwargs,
             )
+    if record_history and sent:
+        record_history_id((chat_id, thread_id), sent)
+    return sent
 
 
 def get_topic_key(message):
@@ -473,11 +540,14 @@ def send_status(
     text,
     auto_delete_seconds=None,
     markup_builder=None,
+    record_history=True,
 ):
     key = (chat_id, thread_id)
     cleanup_status_messages(key)
     builder = markup_builder or get_active_markup_builder(key)
-    sent = send_message_with_menu(chat_id, thread_id, text, markup_builder=builder)
+    sent = send_message_with_menu(
+        chat_id, thread_id, text, markup_builder=builder, record_history=record_history
+    )
     if auto_delete_seconds:
         schedule_delete(chat_id, sent.message_id, delay=auto_delete_seconds)
     else:
@@ -490,11 +560,14 @@ def send_permanent_to_topic(chat_id, thread_id, text, markup_builder=None):
     safe_text = text or "خروجی تولید نشد."
     max_len = 4000
     chunks = [safe_text[i : i + max_len] for i in range(0, len(safe_text), max_len)]
+    key = (chat_id, thread_id)
     for idx, chunk in enumerate(chunks):
         if markup_builder and idx == len(chunks) - 1:
-            send_message_with_menu(chat_id, thread_id, chunk, markup_builder=markup_builder)
+            sent = send_message_with_menu(chat_id, thread_id, chunk, markup_builder=markup_builder)
         else:
-            bot.send_message(chat_id, chunk, **kwargs)
+            sent = bot.send_message(chat_id, chunk, **kwargs)
+        if sent:
+            record_history_id(key, sent)
 
 
 def is_transient_api_error(exc):
@@ -588,10 +661,14 @@ def generate_content_with_retry(contents):
     raise last_exc
 
 
-def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_continuations=3):
+def generate_complete_note(
+    uploaded_files, prompt, chat_id, thread_id, key, run_id, max_continuations=3
+):
     first_resp = generate_content_with_retry([*uploaded_files, prompt])
-    first_text = (first_resp.text or "").strip()
+    if is_job_cancelled(key, run_id):
+        raise InterruptedError("Cancelled by user.")
 
+    first_text = (first_resp.text or "").strip()
     if END_MARKER in first_text:
         return first_text.replace(END_MARKER, "").strip(), True
 
@@ -599,6 +676,9 @@ def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_conti
     is_complete = False
 
     for part_num in range(2, max_continuations + 2):
+        if is_job_cancelled(key, run_id):
+            raise InterruptedError("Cancelled by user.")
+
         send_status(
             chat_id,
             thread_id,
@@ -628,6 +708,9 @@ def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_conti
         )
 
         cont_resp = generate_content_with_retry([*uploaded_files, continuation_prompt])
+        if is_job_cancelled(key, run_id):
+            raise InterruptedError("Cancelled by user.")
+
         cont_text = (cont_resp.text or "").strip()
         has_end = END_MARKER in cont_text
         cleaned_chunk = cont_text.replace(END_MARKER, "").strip()
@@ -927,7 +1010,7 @@ def process_queued_session(
         send_status(
             message.chat.id,
             thread_id,
-            "در حال پردازش درخواست قبلی هستم، لطفاً چند لحظه صبر کن...",
+            "در حال پردازش درخواست قبلی هستم، لطفاً چند لحظه صبر کن یا برای توقف «بازگشت به منوی اصلی» را بزن.",
             auto_delete_seconds=6,
             markup_builder=build_format_menu_markup,
         )
@@ -937,12 +1020,14 @@ def process_queued_session(
         send_status(
             message.chat.id,
             thread_id,
-            "هیچ فایل یا لینکی در صف این تاپیک نیست. اول ویس، ویدیو، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان بفرست.",
+            "هیچ فایل یا لینکی در صف این تاپیک نیست. اول ویس، ویدیو، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان بفرست و بعد دوباره دکمه تبدیل را بزن.",
             auto_delete_seconds=12,
             markup_builder=build_format_menu_markup,
         )
         return
 
+    topic_run_id[key] = topic_run_id.get(key, 0) + 1
+    run_id = topic_run_id[key]
     processing_topics.add(key)
     format_label = "متن" if output_format == "text" else "فایل PDF"
 
@@ -975,6 +1060,9 @@ def process_queued_session(
             )
 
             for item in list(items):
+                if is_job_cancelled(key, run_id):
+                    return
+
                 item_type = item.get("type")
 
                 if item_type == "gdrive":
@@ -989,6 +1077,9 @@ def process_queued_session(
                         )
                     except Exception:
                         downloaded_path = None
+
+                    if is_job_cancelled(key, run_id):
+                        return
 
                     if not downloaded_path or not os.path.exists(downloaded_path):
                         if item in session_queues.get(key, []):
@@ -1008,9 +1099,13 @@ def process_queued_session(
                 elif item_type == "direct_url":
                     try:
                         downloaded_path = download_direct_stream_to_temp(
-                            item["url"], item.get("ext", ".mp4")
+                            item["url"], item.get("ext", ".mp4"), key=key, run_id=run_id
                         )
+                    except InterruptedError:
+                        return
                     except Exception as dl_err:
+                        if is_job_cancelled(key, run_id):
+                            return
                         if item in session_queues.get(key, []):
                             session_queues[key].remove(item)
                         send_status(
@@ -1031,6 +1126,8 @@ def process_queued_session(
                         file_info = bot.get_file(item["file_id"])
                         downloaded = bot.download_file(file_info.file_path)
                     except Exception:
+                        if is_job_cancelled(key, run_id):
+                            return
                         if item in session_queues.get(key, []):
                             session_queues[key].remove(item)
                         send_status(
@@ -1042,12 +1139,18 @@ def process_queued_session(
                         )
                         return
 
+                    if is_job_cancelled(key, run_id):
+                        return
+
                     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=item["ext"])
                     tmp.write(downloaded)
                     tmp.close()
                     local_paths.append(tmp.name)
                     item["sha256"] = compute_file_sha256(tmp.name)
                     downloaded_file_paths.append(tmp.name)
+
+            if is_job_cancelled(key, run_id):
+                return
 
             file_hashes = tuple(item["sha256"] for item in items)
             cache_key = (file_hashes, task_label, tuple(get_model_chain()), PROMPT_VERSION)
@@ -1057,8 +1160,13 @@ def process_queued_session(
                 final_output = cached_output
             else:
                 for file_path in downloaded_file_paths:
+                    if is_job_cancelled(key, run_id):
+                        return
                     uploaded = upload_file_with_retry(file_path)
                     uploaded_files.append(uploaded)
+
+                if is_job_cancelled(key, run_id):
+                    return
 
                 send_status(
                     message.chat.id,
@@ -1073,15 +1181,23 @@ def process_queued_session(
                         prompt,
                         message.chat.id,
                         thread_id,
+                        key,
+                        run_id,
                     )
                 else:
                     response = generate_content_with_retry([*uploaded_files, prompt])
                     raw_output = response.text or "No output generated."
                     is_complete = bool(response.text)
 
+                if is_job_cancelled(key, run_id):
+                    return
+
                 final_output = clean_math_and_markdown(raw_output or "No output generated.")
                 if is_complete and final_output:
                     cache_set(cache_key, final_output)
+
+        if is_job_cancelled(key, run_id):
+            return
 
         cleanup_status_messages(key)
 
@@ -1098,6 +1214,9 @@ def process_queued_session(
             local_paths.append(pdf_tmp.name)
 
             generate_rtl_pdf(final_output, pdf_tmp.name)
+
+            if is_job_cancelled(key, run_id):
+                return
 
             first_line = next(
                 (
@@ -1116,17 +1235,21 @@ def process_queued_session(
                 markup_builder=build_format_menu_markup,
             )
 
+    except InterruptedError:
+        return
     except Exception as exc:
-        send_status(
-            message.chat.id,
-            thread_id,
-            f"خطا در پردازش: {exc}",
-            auto_delete_seconds=25,
-            markup_builder=build_format_menu_markup,
-        )
+        if not is_job_cancelled(key, run_id):
+            send_status(
+                message.chat.id,
+                thread_id,
+                f"خطا در پردازش: {exc}",
+                auto_delete_seconds=25,
+                markup_builder=build_format_menu_markup,
+            )
 
     finally:
-        processing_topics.discard(key)
+        if topic_run_id.get(key) == run_id:
+            processing_topics.discard(key)
         for path in local_paths:
             if os.path.exists(path):
                 os.remove(path)
@@ -1139,11 +1262,23 @@ def process_queued_session(
                 pass
 
 
+def open_clear_menu(message):
+    key = get_topic_key(message)
+    cancel_active_job(key)
+    active_task.pop(key, None)
+
+    send_status(
+        message.chat.id,
+        message.message_thread_id,
+        "عملیات پاک‌کردن را انتخاب کن 👇",
+        markup_builder=build_clear_menu_markup,
+    )
+
+
 def open_format_menu(message, task_key):
     key = get_topic_key(message)
     task = TASKS[task_key]
     active_task[key] = task_key
-    pending_format.pop(key, None)
 
     items = session_queues.get(key, [])
     if items:
@@ -1152,7 +1287,10 @@ def open_format_menu(message, task_key):
             f"({len(items)} فایل/لینک آماده در صف هست؛ اگر فایل جدید داری دکمه «{BTN_NEW_NOTE}» رو بزن)"
         )
     else:
-        prompt_text = f"نوع خروجی «{task['task_label']}» رو از منوی پایین انتخاب کن 👇"
+        prompt_text = (
+            f"وارد بخش «{task['task_label']}» شدی.\n"
+            "فایل (ویس، ویدیو، PDF) یا لینک را بفرست و بعد از منوی پایین «تبدیل به متن» یا «تبدیل به PDF» را بزن 👇"
+        )
 
     send_status(
         message.chat.id,
@@ -1172,7 +1310,6 @@ def handle_format_selection(message, output_format):
     items = session_queues.get(key, [])
 
     if items:
-        pending_format.pop(key, None)
         process_queued_session(
             message,
             prompt=task["prompt"],
@@ -1182,30 +1319,20 @@ def handle_format_selection(message, output_format):
             output_format=output_format,
         )
     else:
-        pending_format[key] = output_format
         format_text = "متن پیام" if output_format == "text" else "فایل PDF"
         send_status(
             message.chat.id,
             message.message_thread_id,
-            f"فایل (ویس، ویدیو، PDF)، لینک Google Drive یا لینک کلاس فاریان رو بفرست تا برات به {format_text} ({task['task_label']}) تبدیلش کنم 📥",
+            f"هنوز فایل یا لینکی نفرستادی. اول فایل (ویس، ویدیو، PDF) یا لینک را بفرست و بعد دوباره دکمه تبدیل به {format_text} را بزن 📥",
             markup_builder=build_format_menu_markup,
         )
 
 
 def handle_new_note(message):
     key = get_topic_key(message)
-    if key in processing_topics:
-        send_status(
-            message.chat.id,
-            message.message_thread_id,
-            "صبر کن پردازش فعلی تموم بشه، بعد دکمه ساخت جزوه جدید رو بزن.",
-            auto_delete_seconds=6,
-            markup_builder=build_format_menu_markup,
-        )
-        return
-
+    cancel_active_job(key)
     session_queues.pop(key, None)
-    pending_format.pop(key, None)
+
     task_key = active_task.get(key, "build")
     if task_key not in TASKS:
         task_key = "build"
@@ -1214,42 +1341,23 @@ def handle_new_note(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "لینک کلاس فاریان، لینک Google Drive یا فایل جدید (ویس/ویدیو/PDF) رو بفرست و بعد «تبدیل به متن» یا «تبدیل به PDF» رو بزن 📥",
+        "صف خالی شد. لینک کلاس فاریان، لینک Google Drive یا فایل جدید (ویس/ویدیو/PDF) رو بفرست و بعد «تبدیل به متن» یا «تبدیل به PDF» رو بزن 📥",
         markup_builder=build_format_menu_markup,
     )
-
-
-def run_if_pending(message, key):
-    fmt = pending_format.pop(key, None)
-    if fmt in ("text", "pdf"):
-        task_key = active_task.get(key, "build")
-        if task_key not in TASKS:
-            task_key = "build"
-        active_task[key] = task_key
-        task = TASKS[task_key]
-        process_queued_session(
-            message,
-            prompt=task["prompt"],
-            task_label=task["task_label"],
-            pdf_filename=task["pdf_filename"],
-            use_continuation=task["use_continuation"],
-            output_format=fmt,
-        )
-        return True
-    return False
 
 
 @bot.message_handler(commands=["menu"])
 def handle_menu(message):
     key = get_topic_key(message)
+    cancel_active_job(key)
     active_task.pop(key, None)
-    pending_format.pop(key, None)
     delete_message_safe(message.chat.id, message.message_id)
     send_message_with_menu(
         message.chat.id,
         message.message_thread_id,
         "منوی دکمه‌های ربات در پایین صفحه فعال شد 👇",
         markup_builder=build_main_menu_markup,
+        record_history=True,
     )
 
 
@@ -1257,25 +1365,30 @@ def handle_menu(message):
 def handle_help(message):
     help_text = (
         "آماده ساخت جزوه، خلاصه شب امتحان و آزمون تمرینی هستم.\n\n"
-        "۱. از منوی پایین دکمه دلخواهت (جزوه، خلاصه یا آزمون) را بزن تا منوی «تبدیل به متن» و «تبدیل به PDF» باز شود.\n"
+        "۱. از منوی پایین دکمه دلخواهت (جزوه، خلاصه یا آزمون) را بزن.\n"
         "۲. فایل ویس، ویدیو، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان (faryan.cloud/play/...) را بفرست.\n"
-        "۳. بعد از گرفتن خروجی در همان منو می‌مانی و با یک کلیک می‌توانی روش دوم را هم بگیری؛ برای فایل بعدی «🆕 ساخت جزوه جدید» را بزن."
+        "۳. بعد از ارسال فایل، هر زمان آماده بودی «📝 تبدیل به متن» یا «📄 تبدیل به PDF» را بزن تا پردازش شروع شود."
     )
     send_status(
-        message.chat.id, message.message_thread_id, help_text, auto_delete_seconds=20
+        message.chat.id,
+        message.message_thread_id,
+        help_text,
+        auto_delete_seconds=20,
+        record_history=False,
     )
 
 
 @bot.message_handler(commands=["clear"])
-def handle_clear(message):
+def handle_clear_cmd(message):
     key = get_topic_key(message)
+    cancel_active_job(key)
     session_queues.pop(key, None)
-    pending_format.pop(key, None)
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "صف فایل‌ها و دستور در حال انتظار این تاپیک پاک شد.",
+        "صف فایل‌های این تاپیک پاک شد.",
         auto_delete_seconds=10,
+        record_history=False,
     )
 
 
@@ -1295,7 +1408,7 @@ def handle_quiz(message):
 
 
 @bot.message_handler(
-    func=lambda m: bool(m.text) and m.text.strip() in MENU_BUTTONS,
+    func=lambda m: bool(m.text) and m.text.strip() in ALL_MENU_BUTTONS,
     content_types=["text"],
 )
 def handle_menu_button(message):
@@ -1309,6 +1422,38 @@ def handle_menu_button(message):
         open_format_menu(message, "summary")
     elif text == BTN_QUIZ:
         open_format_menu(message, "quiz")
+    elif text == BTN_CLEAR:
+        open_clear_menu(message)
+    elif text == BTN_CLEAR_QUEUE:
+        cancel_active_job(key)
+        history = session_message_history.pop(key, set())
+        for mid in history:
+            delete_message_safe(message.chat.id, mid)
+        session_queues.pop(key, None)
+        active_task.pop(key, None)
+        send_status(
+            message.chat.id,
+            message.message_thread_id,
+            "صف پردازش پاک شد و پیام‌های خروجی مربوط به آن از چت حذف شدند.",
+            auto_delete_seconds=10,
+            markup_builder=build_main_menu_markup,
+            record_history=False,
+        )
+    elif text == BTN_CLEAR_ALL:
+        cancel_active_job(key)
+        history = session_message_history.pop(key, set())
+        for mid in history:
+            delete_message_safe(message.chat.id, mid)
+        session_queues.pop(key, None)
+        active_task.pop(key, None)
+        send_status(
+            message.chat.id,
+            message.message_thread_id,
+            "تمام وضعیت‌های این تاپیک ریست شد و پیام‌های ربات پاک شدند.",
+            auto_delete_seconds=10,
+            markup_builder=build_main_menu_markup,
+            record_history=False,
+        )
     elif text == BTN_FORMAT_TEXT:
         handle_format_selection(message, "text")
     elif text == BTN_FORMAT_PDF:
@@ -1316,16 +1461,15 @@ def handle_menu_button(message):
     elif text == BTN_NEW_NOTE:
         handle_new_note(message)
     elif text == BTN_BACK:
+        cancel_active_job(key)
         active_task.pop(key, None)
-        pending_format.pop(key, None)
         send_status(
             message.chat.id,
             message.message_thread_id,
-            "به منوی اصلی برگشتی 👇",
+            "پردازش متوقف شد و به منوی اصلی برگشتی 👇",
             markup_builder=build_main_menu_markup,
+            record_history=False,
         )
-    elif text == BTN_CLEAR:
-        handle_clear(message)
     elif text == BTN_HELP:
         handle_help(message)
 
@@ -1364,18 +1508,17 @@ def handle_file(message):
         return
 
     key = get_topic_key(message)
+    record_history_id(key, message)
+
     session_queues.setdefault(key, []).append(
         {"type": "telegram", "file_id": file_id, "ext": ext, "label": label}
     )
-
-    if run_if_pending(message, key):
-        return
 
     count = len(session_queues[key])
     if key in active_task:
         status_text = (
             f"فایل دریافت شد: {label} (تعداد در صف: {count}) ✅\n"
-            f"حالا از منوی پایین «{BTN_FORMAT_TEXT}» یا «{BTN_FORMAT_PDF}» رو بزن."
+            f"حالا هر وقت آماده بودی از منوی پایین «{BTN_FORMAT_TEXT}» یا «{BTN_FORMAT_PDF}» رو بزن."
         )
     else:
         status_text = (
@@ -1410,17 +1553,16 @@ def handle_text(message):
         return
 
     key = get_topic_key(message)
-    session_queues.setdefault(key, []).extend(items_to_add)
+    record_history_id(key, message)
 
-    if run_if_pending(message, key):
-        return
+    session_queues.setdefault(key, []).extend(items_to_add)
 
     count = len(session_queues[key])
     first_label = items_to_add[0]["label"]
     if key in active_task:
         status_text = (
             f"لینک دریافت شد ({first_label} - تعداد در صف: {count}) ✅\n"
-            f"حالا از منوی پایین «{BTN_FORMAT_TEXT}» یا «{BTN_FORMAT_PDF}» رو بزن."
+            f"حالا هر وقت آماده بودی از منوی پایین «{BTN_FORMAT_TEXT}» یا «{BTN_FORMAT_PDF}» رو بزن."
         )
     else:
         status_text = (
