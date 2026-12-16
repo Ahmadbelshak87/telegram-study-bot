@@ -19,6 +19,9 @@ from fpdf import FPDF
 import arabic_reshaper
 from bidi.algorithm import get_display
 
+import config_manager as cfg
+import admin_bot
+
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
@@ -43,53 +46,11 @@ bot_message_history = {}
 user_message_history = {}
 
 # Bounded deterministic cache
-PROMPT_VERSION = "v13_fixed_clear_menus"
+PROMPT_VERSION = "v14_dynamic_admin_panel"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
 END_MARKER = "[[END_OF_LECTURE]]"
-
-# Main Reply Keyboard button labels
-BTN_BUILD = "📝 ساخت جزوه کامل"
-BTN_SUMMARY = "⚡ خلاصه شب امتحان"
-BTN_QUIZ = "🎯 ساخت آزمون تمرینی"
-BTN_CLEAR = "🗑 پاک کردن"
-BTN_HELP = "❓ راهنما"
-
-# Clear Submenu button labels
-BTN_CLEAR_QUEUE = "🗑 پاک کردن صف"
-BTN_CLEAR_ALL = "🧹 پاک کردن همه"
-BTN_CLEAR_MSGS = "💥 پاک کردن تمام پیام‌ها"
-
-# Output Format Submenu button labels
-BTN_FORMAT_TEXT = "📝 تبدیل به متن"
-BTN_FORMAT_PDF = "📄 تبدیل به PDF"
-BTN_NEW_NOTE = "🆕 ساخت جزوه جدید"
-BTN_BACK = "🔙 بازگشت به منوی اصلی"
-
-MENU_BUTTONS = {
-    BTN_BUILD,
-    BTN_SUMMARY,
-    BTN_QUIZ,
-    BTN_CLEAR,
-    BTN_HELP,
-}
-
-CLEAR_MENU_BUTTONS = {
-    BTN_CLEAR_QUEUE,
-    BTN_CLEAR_ALL,
-    BTN_CLEAR_MSGS,
-    BTN_BACK,
-}
-
-FORMAT_MENU_BUTTONS = {
-    BTN_FORMAT_TEXT,
-    BTN_FORMAT_PDF,
-    BTN_NEW_NOTE,
-    BTN_BACK,
-}
-
-ALL_MENU_BUTTONS = MENU_BUTTONS.union(CLEAR_MENU_BUTTONS).union(FORMAT_MENU_BUTTONS)
 
 URL_PATTERN = re.compile(r"https?://[^\s]+")
 FARYAN_PLAY_PATTERN = re.compile(
@@ -167,90 +128,56 @@ TAGGING_RULES = (
     f"  3) Leave a blank line after the board block, then continue the instructor's spoken explanation.\n"
 )
 
-STUDY_NOTE_PROMPT = (
-    "You are an expert academic transcriber and lecture note author. Carefully scan the "
-    "ENTIRE attached lecture video, audio, PDF, and/or note images from the very first second "
-    "(00:00) to the very last second, and produce a complete, faithful, well-structured "
-    "lecture note in standard Persian (Farsi).\n"
-    "Follow these rules strictly:\n"
-    "1. FULL COVERAGE FROM START TO FINISH (ZERO OMISSION): Cover 100% of the lecture "
-    "chronologically until the instructor's closing words. Include every explanation, "
-    "definition, derivation, transition, board writing, and example in full detail. Do NOT summarize, "
-    "shorten, skip sections, or stop early. Only fix punctuation and remove meaningless "
-    "verbal hesitations or false starts.\n"
-    "2. NUMBERED SECTIONS & FLOWING PARAGRAPHS (MANDATORY): Start with a clear main "
-    "session title prefixed with '# '. Divide the entire lecture into logical, sequential "
-    "numbered sections ('## 1. ...', '## 2. ...', '## 3. ...' using Persian digits) "
-    "separated by '---'. Write the body under each numbered heading as full, cohesive, "
-    "flowing paragraphs—do NOT turn regular sentences into bullet lists ('* '). Use "
-    "bullet points ONLY when the instructor explicitly enumerates short distinct items "
-    "(such as listing the four quadrants or cases).\n"
-    "3. When written notes/PDF are also attached, align headings and exact technical "
-    "spelling with them and integrate the complete spoken explanations underneath.\n"
-    "4. Keep technical English terms alongside their Persian equivalents where mentioned.\n"
-    + TAGGING_RULES
-    + MATH_AND_SYMBOL_RULES
-    + f"COMPLETION MARKER: ONLY after you have covered the entire lecture up to the "
-    f"very last second of the audio/video/materials, put {END_MARKER} on a separate final line.\n"
-)
 
-EXAM_SUMMARY_PROMPT = (
-    "You are an expert academic tutor preparing a high-yield night-before-exam review sheet. "
-    "Based strictly on the ENTIRE attached lecture video, audio, PDF, and/or note images for this "
-    "class session, write a concise, structured exam summary in standard Persian (Farsi).\n"
-    "Follow these rules strictly:\n"
-    "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# ' "
-    "(including the session topic). Divide the summary into clear numbered sections "
-    "('## 1. ...', '## 2. ...' using Persian digits) separated by '---', covering: "
-    "(a) Core Definitions & Concepts, (b) Essential Formulas, Rules & Conditions, "
-    "(c) Key Problem-Solving Steps & Examples, and (d) Exam Traps & Instructor Emphases.\n"
-    "2. Keep every point brief, scannable, and bullet-pointed ('* ') so a student can review "
-    "the entire session in 10 minutes before an exam.\n"
-    "3. Keep technical English terms alongside their Persian translations where appropriate.\n"
-    "4. Do not invent information outside the provided materials.\n"
-    + TAGGING_RULES
-    + MATH_AND_SYMBOL_RULES
-)
+def get_task_info(task_key):
+    if task_key == "build":
+        prompt = (
+            cfg.get_prompt("build")
+            + "\n"
+            + TAGGING_RULES
+            + MATH_AND_SYMBOL_RULES
+            + f"COMPLETION MARKER: ONLY after you have covered the entire lecture up to the "
+            f"very last second of the audio/video/materials, put {END_MARKER} on a separate final line.\n"
+        )
+        return {
+            "prompt": prompt,
+            "task_label": cfg.get_btn_label("build"),
+            "pdf_filename": "Session_Note.pdf",
+            "use_continuation": True,
+        }
+    if task_key == "summary":
+        prompt = cfg.get_prompt("summary") + "\n" + TAGGING_RULES + MATH_AND_SYMBOL_RULES
+        return {
+            "prompt": prompt,
+            "task_label": cfg.get_btn_label("summary"),
+            "pdf_filename": "Exam_Summary.pdf",
+            "use_continuation": False,
+        }
+    if task_key == "quiz":
+        prompt = cfg.get_prompt("quiz") + "\n" + MATH_AND_SYMBOL_RULES
+        return {
+            "prompt": prompt,
+            "task_label": cfg.get_btn_label("quiz"),
+            "pdf_filename": "Practice_Quiz.pdf",
+            "use_continuation": False,
+        }
 
-PRACTICE_QUIZ_PROMPT = (
-    "You are an expert university examiner. Based strictly on the ENTIRE attached lecture "
-    "video, audio, PDF, and/or note images for this class session, design a comprehensive practice "
-    "exam with a complete answer key in standard Persian (Farsi).\n"
-    "Follow these rules strictly:\n"
-    "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# '. "
-    "Divide the output into three clearly numbered sections separated by '---':\n"
-    "   - '## 1. ...' Multiple-Choice Questions (8 to 10 conceptual and problem-solving "
-    "questions numbered 1 to 10, each with 4 options labeled with Persian letters).\n"
-    "   - '## 2. ...' Descriptive & Problem-Solving Questions (3 to 4 exam-style open "
-    "questions testing deeper understanding and derivations).\n"
-    "   - '## 3. ...' Complete Answer Key & Step-by-Step Explanations (provide the exact "
-    "correct choice and a brief, clear explanation for every single question in sections 1 and 2).\n"
-    "2. Prioritize topics emphasized by the instructor during the lecture.\n"
-    "3. Ensure every question is solvable strictly from the provided session materials.\n"
-    "4. Keep technical English terms alongside their Persian translations where appropriate.\n"
-    + MATH_AND_SYMBOL_RULES
-)
+    custom_cb = cfg.get_custom_button_by_id(task_key)
+    if custom_cb and custom_cb.get("type") == "ai":
+        prompt = (
+            custom_cb["content"]
+            + "\n\nRespond clearly in standard Persian (Farsi) unless the instruction specifies otherwise.\n"
+            + TAGGING_RULES
+            + MATH_AND_SYMBOL_RULES
+        )
+        return {
+            "prompt": prompt,
+            "task_label": custom_cb["label"],
+            "pdf_filename": f"{custom_cb['id']}.pdf",
+            "use_continuation": False,
+        }
 
-TASKS = {
-    "build": {
-        "prompt": STUDY_NOTE_PROMPT,
-        "task_label": "جزوه کامل جلسه",
-        "pdf_filename": "Session_Note.pdf",
-        "use_continuation": True,
-    },
-    "summary": {
-        "prompt": EXAM_SUMMARY_PROMPT,
-        "task_label": "خلاصه شب امتحان",
-        "pdf_filename": "Exam_Summary.pdf",
-        "use_continuation": False,
-    },
-    "quiz": {
-        "prompt": PRACTICE_QUIZ_PROMPT,
-        "task_label": "آزمون تمرینی",
-        "pdf_filename": "Practice_Quiz.pdf",
-        "use_continuation": False,
-    },
-}
+    return get_task_info("build")
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -361,19 +288,35 @@ def download_direct_stream_to_temp(url, ext, key=None, run_id=None):
         raise
 
 
+def _make_btn_obj(label, style="", styled=True):
+    if styled and style:
+        return {"text": label, "style": style}
+    return {"text": label}
+
+
+def _build_row(keys, styled=True):
+    row = []
+    for k in keys:
+        if cfg.is_btn_visible(k):
+            row.append(_make_btn_obj(cfg.get_btn_label(k), cfg.get_btn_style(k), styled))
+    return row
+
+
 def build_main_menu_markup(styled=True):
-    if styled:
-        rows = [
-            [{"text": BTN_BUILD, "style": "success"}],
-            [{"text": BTN_SUMMARY, "style": "primary"}, {"text": BTN_QUIZ}],
-            [{"text": BTN_CLEAR}, {"text": BTN_HELP}],
-        ]
-    else:
-        rows = [
-            [{"text": BTN_BUILD}],
-            [{"text": BTN_SUMMARY}, {"text": BTN_QUIZ}],
-            [{"text": BTN_CLEAR}, {"text": BTN_HELP}],
-        ]
+    rows = []
+    for key_group in (["build"], ["summary", "quiz"], ["clear", "help"]):
+        r = _build_row(key_group, styled)
+        if r:
+            rows.append(r)
+
+    visible_customs = [cb for cb in cfg.get_custom_buttons() if cb.get("visible", True)]
+    for i in range(0, len(visible_customs), 2):
+        pair = visible_customs[i : i + 2]
+        rows.append([_make_btn_obj(cb["label"], cb.get("style", ""), styled) for cb in pair])
+
+    if not rows:
+        rows.append([_make_btn_obj(cfg.get_btn_label("help"), "", styled)])
+
     payload = {
         "keyboard": rows,
         "resize_keyboard": True,
@@ -383,18 +326,12 @@ def build_main_menu_markup(styled=True):
 
 
 def build_clear_menu_markup(styled=True):
-    if styled:
-        rows = [
-            [{"text": BTN_CLEAR_QUEUE}, {"text": BTN_CLEAR_ALL, "style": "primary"}],
-            [{"text": BTN_CLEAR_MSGS, "style": "danger"}],
-            [{"text": BTN_BACK}],
-        ]
-    else:
-        rows = [
-            [{"text": BTN_CLEAR_QUEUE}, {"text": BTN_CLEAR_ALL}],
-            [{"text": BTN_CLEAR_MSGS}],
-            [{"text": BTN_BACK}],
-        ]
+    rows = []
+    for key_group in (["clear_queue", "clear_all"], ["clear_msgs"], ["back"]):
+        r = _build_row(key_group, styled)
+        if r:
+            rows.append(r)
+
     payload = {
         "keyboard": rows,
         "resize_keyboard": True,
@@ -404,21 +341,12 @@ def build_clear_menu_markup(styled=True):
 
 
 def build_format_menu_markup(styled=True):
-    if styled:
-        rows = [
-            [
-                {"text": BTN_FORMAT_TEXT, "style": "primary"},
-                {"text": BTN_FORMAT_PDF, "style": "success"},
-            ],
-            [{"text": BTN_NEW_NOTE}],
-            [{"text": BTN_BACK}],
-        ]
-    else:
-        rows = [
-            [{"text": BTN_FORMAT_TEXT}, {"text": BTN_FORMAT_PDF}],
-            [{"text": BTN_NEW_NOTE}],
-            [{"text": BTN_BACK}],
-        ]
+    rows = []
+    for key_group in (["format_text", "format_pdf"], ["new_note"], ["back"]):
+        r = _build_row(key_group, styled)
+        if r:
+            rows.append(r)
+
     payload = {
         "keyboard": rows,
         "resize_keyboard": True,
@@ -505,6 +433,10 @@ def compute_file_sha256(file_path):
         for chunk in iter(lambda: f.read(65536), b""):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def compute_text_sha256(text):
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
 
 
 def cache_get(cache_key):
@@ -638,7 +570,7 @@ def generate_content_with_retry(contents):
         while config_idx < len(CONFIG_CANDIDATES):
             cfg_kwargs = CONFIG_CANDIDATES[config_idx]
             try:
-                cfg = types.GenerateContentConfig(**cfg_kwargs)
+                gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
             except Exception:
                 config_idx += 1
                 continue
@@ -647,7 +579,7 @@ def generate_content_with_retry(contents):
                 resp = client.models.generate_content(
                     model=model_name,
                     contents=contents,
-                    config=cfg,
+                    config=gen_cfg,
                 )
                 print(f"[StudyBot] Generated successfully with model: {model_name}")
                 return resp
@@ -1026,7 +958,7 @@ def process_queued_session(
         send_status(
             message.chat.id,
             thread_id,
-            "در حال پردازش درخواست قبلی هستم، لطفاً چند لحظه صبر کن یا برای توقف «بازگشت به منوی اصلی» را بزن.",
+            f"در حال پردازش درخواست قبلی هستم، لطفاً چند لحظه صبر کن یا برای توقف «{cfg.get_btn_label('back')}» را بزن.",
             auto_delete_seconds=6,
             markup_builder=build_format_menu_markup,
         )
@@ -1046,6 +978,7 @@ def process_queued_session(
     run_id = topic_run_id[key]
     processing_topics.add(key)
     format_label = "متن" if output_format == "text" else "فایل PDF"
+    prompt_sig = compute_text_sha256(prompt)
 
     local_paths = []
     temp_dirs = []
@@ -1056,7 +989,7 @@ def process_queued_session(
         cached_output = None
         if all(item.get("sha256") for item in items):
             known_hashes = tuple(item["sha256"] for item in items)
-            cache_key = (known_hashes, task_label, tuple(get_model_chain()), PROMPT_VERSION)
+            cache_key = (known_hashes, prompt_sig, tuple(get_model_chain()), PROMPT_VERSION)
             cached_output = cache_get(cache_key)
 
         if cached_output is not None:
@@ -1169,7 +1102,7 @@ def process_queued_session(
                 return
 
             file_hashes = tuple(item["sha256"] for item in items)
-            cache_key = (file_hashes, task_label, tuple(get_model_chain()), PROMPT_VERSION)
+            cache_key = (file_hashes, prompt_sig, tuple(get_model_chain()), PROMPT_VERSION)
             cached_output = cache_get(cache_key)
 
             if cached_output is not None:
@@ -1286,27 +1219,26 @@ def open_clear_menu(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "عملیات پاک‌کردن را انتخاب کن 👇",
+        cfg.get_msg("clear_menu_prompt"),
         markup_builder=build_clear_menu_markup,
     )
 
 
 def open_format_menu(message, task_key):
     key = get_topic_key(message)
-    task = TASKS[task_key]
+    task = get_task_info(task_key)
     active_task[key] = task_key
 
     items = session_queues.get(key, [])
     if items:
-        prompt_text = (
-            f"نوع خروجی «{task['task_label']}» رو از منوی پایین انتخاب کن 👇\n"
-            f"({len(items)} فایل/لینک آماده در صف هست؛ اگر فایل جدید داری دکمه «{BTN_NEW_NOTE}» رو بزن)"
+        prompt_text = cfg.get_msg(
+            "format_queued",
+            task_label=task["task_label"],
+            count=len(items),
+            new_note_btn=cfg.get_btn_label("new_note"),
         )
     else:
-        prompt_text = (
-            f"وارد بخش «{task['task_label']}» شدی.\n"
-            "فایل (ویس، ویدیو، PDF) یا لینک را بفرست و بعد از منوی پایین «تبدیل به متن» یا «تبدیل به PDF» را بزن 👇"
-        )
+        prompt_text = cfg.get_msg("format_empty", task_label=task["task_label"])
 
     send_status(
         message.chat.id,
@@ -1319,10 +1251,8 @@ def open_format_menu(message, task_key):
 def handle_format_selection(message, output_format):
     key = get_topic_key(message)
     task_key = active_task.get(key, "build")
-    if task_key not in TASKS:
-        task_key = "build"
     active_task[key] = task_key
-    task = TASKS[task_key]
+    task = get_task_info(task_key)
     items = session_queues.get(key, [])
 
     if items:
@@ -1350,14 +1280,12 @@ def handle_new_note(message):
     session_queues.pop(key, None)
 
     task_key = active_task.get(key, "build")
-    if task_key not in TASKS:
-        task_key = "build"
     active_task[key] = task_key
 
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "صف خالی شد. لینک کلاس فاریان، لینک Google Drive یا فایل جدید (ویس/ویدیو/PDF) رو بفرست و بعد «تبدیل به متن» یا «تبدیل به PDF» رو بزن 📥",
+        cfg.get_msg("new_note_done"),
         markup_builder=build_format_menu_markup,
     )
 
@@ -1384,7 +1312,7 @@ def handle_menu(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "منوی دکمه‌های ربات در پایین صفحه فعال شد 👇",
+        cfg.get_msg("menu_activated"),
         markup_builder=build_main_menu_markup,
     )
 
@@ -1393,16 +1321,10 @@ def handle_menu(message):
 def handle_help(message):
     key = get_topic_key(message)
     record_user_message_id(key, message)
-    help_text = (
-        "آماده ساخت جزوه، خلاصه شب امتحان و آزمون تمرینی هستم.\n\n"
-        "۱. از منوی پایین دکمه دلخواهت (جزوه، خلاصه یا آزمون) را بزن.\n"
-        "۲. فایل ویس، ویدیو، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان (faryan.cloud/play/...) را بفرست.\n"
-        "۳. بعد از ارسال فایل، هر زمان آماده بودی «📝 تبدیل به متن» یا «📄 تبدیل به PDF» را بزن تا پردازش شروع شود."
-    )
     send_status(
         message.chat.id,
         message.message_thread_id,
-        help_text,
+        cfg.get_msg("help_text"),
         auto_delete_seconds=20,
         record_history=False,
     )
@@ -1414,7 +1336,7 @@ def handle_clear_cmd(message):
     record_user_message_id(key, message)
     cancel_active_job(key)
     session_queues.pop(key, None)
-    reset_to_main_menu(message, "✅ صف فایل‌های این تاپیک پاک شد.")
+    reset_to_main_menu(message, cfg.get_msg("clear_queue_done"))
 
 
 @bot.message_handler(commands=["build"])
@@ -1436,41 +1358,51 @@ def handle_quiz(message):
 
 
 @bot.message_handler(
-    func=lambda m: bool(m.text) and m.text.strip() in ALL_MENU_BUTTONS,
+    func=lambda m: bool(m.text) and cfg.match_button(m.text.strip()) is not None,
     content_types=["text"],
 )
 def handle_menu_button(message):
     text = message.text.strip()
     key = get_topic_key(message)
+    matched = cfg.match_button(text)
     delete_message_safe(message.chat.id, message.message_id)
 
-    if text == BTN_BUILD:
-        open_format_menu(message, "build")
-    elif text == BTN_SUMMARY:
-        open_format_menu(message, "summary")
-    elif text == BTN_QUIZ:
-        open_format_menu(message, "quiz")
-    elif text == BTN_CLEAR:
+    if not matched:
+        return
+
+    match_type, payload = matched
+
+    if match_type == "custom":
+        if payload.get("type") == "ai":
+            open_format_menu(message, payload["id"])
+        else:
+            send_permanent_to_topic(
+                message.chat.id,
+                message.message_thread_id,
+                payload.get("content", ""),
+                markup_builder=get_active_markup_builder(key),
+            )
+        return
+
+    btn_key = payload
+
+    if btn_key in ("build", "summary", "quiz"):
+        open_format_menu(message, btn_key)
+    elif btn_key == "clear":
         open_clear_menu(message)
-    elif text == BTN_CLEAR_QUEUE:
+    elif btn_key == "clear_queue":
         cancel_active_job(key)
         session_queues.pop(key, None)
-        reset_to_main_menu(
-            message,
-            "✅ صف پردازش پاک شد و به منوی اصلی برگشتی 👇",
-        )
-    elif text == BTN_CLEAR_ALL:
+        reset_to_main_menu(message, cfg.get_msg("clear_queue_done"))
+    elif btn_key == "clear_all":
         cancel_active_job(key)
         cleanup_status_messages(key)
         bot_ids = bot_message_history.pop(key, set())
         for mid in bot_ids:
             delete_message_safe(message.chat.id, mid)
         session_queues.pop(key, None)
-        reset_to_main_menu(
-            message,
-            "✅ صف ریست شد، پیام‌های ربات پاک شدند و به منوی اصلی برگشتی 👇",
-        )
-    elif text == BTN_CLEAR_MSGS:
+        reset_to_main_menu(message, cfg.get_msg("clear_all_done"))
+    elif btn_key == "clear_msgs":
         cancel_active_job(key)
         cleanup_status_messages(key)
         bot_ids = bot_message_history.pop(key, set())
@@ -1482,20 +1414,20 @@ def handle_menu_button(message):
             if not delete_message_safe(message.chat.id, mid):
                 user_delete_failed = True
         session_queues.pop(key, None)
-        status_note = "✅ تمام پیام‌های این تاپیک پاک شدند و به منوی اصلی برگشتی 👇"
+        status_note = cfg.get_msg("clear_msgs_done")
         if user_delete_failed:
             status_note += "\n⚠️ برخی پیام‌های خودت پاک نشدند؛ مطمئن شو ربات در گروه ادمین با دسترسی «حذف پیام‌ها» باشد."
         reset_to_main_menu(message, status_note)
-    elif text == BTN_FORMAT_TEXT:
+    elif btn_key == "format_text":
         handle_format_selection(message, "text")
-    elif text == BTN_FORMAT_PDF:
+    elif btn_key == "format_pdf":
         handle_format_selection(message, "pdf")
-    elif text == BTN_NEW_NOTE:
+    elif btn_key == "new_note":
         handle_new_note(message)
-    elif text == BTN_BACK:
+    elif btn_key == "back":
         cancel_active_job(key)
-        reset_to_main_menu(message, "به منوی اصلی برگشتی 👇")
-    elif text == BTN_HELP:
+        reset_to_main_menu(message, cfg.get_msg("back_to_main"))
+    elif btn_key == "help":
         handle_help(message)
 
 
@@ -1543,12 +1475,12 @@ def handle_file(message):
     if key in active_task:
         status_text = (
             f"فایل دریافت شد: {label} (تعداد در صف: {count}) ✅\n"
-            f"حالا هر وقت آماده بودی از منوی پایین «{BTN_FORMAT_TEXT}» یا «{BTN_FORMAT_PDF}» رو بزن."
+            f"حالا هر وقت آماده بودی از منوی پایین «{cfg.get_btn_label('format_text')}» یا «{cfg.get_btn_label('format_pdf')}» رو بزن."
         )
     else:
         status_text = (
             f"به صف اضافه شد: {label} (تعداد در صف: {count}).\n"
-            "فایل بعدی را بفرست یا از منوی پایین دکمه ساخت جزوه، خلاصه یا آزمون را بزن."
+            "فایل بعدی را بفرست یا از منوی پایین دکمه موردنظرت را بزن."
         )
 
     send_status(
@@ -1587,12 +1519,12 @@ def handle_text(message):
     if key in active_task:
         status_text = (
             f"لینک دریافت شد ({first_label} - تعداد در صف: {count}) ✅\n"
-            f"حالا هر وقت آماده بودی از منوی پایین «{BTN_FORMAT_TEXT}» یا «{BTN_FORMAT_PDF}» رو بزن."
+            f"حالا هر وقت آماده بودی از منوی پایین «{cfg.get_btn_label('format_text')}» یا «{cfg.get_btn_label('format_pdf')}» رو بزن."
         )
     else:
         status_text = (
             f"به صف اضافه شد: {len(items_to_add)} لینک (تعداد در صف: {count}).\n"
-            "فایل بعدی را بفرست یا از منوی پایین دکمه ساخت جزوه، خلاصه یا آزمون را بزن."
+            "فایل بعدی را بفرست یا از منوی پایین دکمه موردنظرت را بزن."
         )
 
     send_status(
@@ -1604,7 +1536,9 @@ def handle_text(message):
 
 
 if __name__ == "__main__":
+    cfg.load_config()
     threading.Thread(target=run_health_server, daemon=True).start()
+    admin_bot.start_admin_bot_in_background()
     while True:
         try:
             bot.infinity_polling(timeout=30, long_polling_timeout=25)
