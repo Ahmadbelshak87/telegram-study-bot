@@ -42,7 +42,7 @@ topic_run_id = {}
 session_message_history = {}
 
 # Bounded deterministic cache
-PROMPT_VERSION = "v11_clear_all_messages_and_main_menu"
+PROMPT_VERSION = "v12_clean_emojis"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
@@ -839,7 +839,7 @@ def clean_math_and_markdown(text):
         stripped = line.lstrip()
         if stripped.startswith("#"):
             title = stripped.lstrip("#").strip().replace("**", "")
-            cleaned_lines.append(f"\U0001f4cc {title}" if title else "")
+            cleaned_lines.append(f"📌 {title}" if title else "")
         else:
             line = line.replace("**", "")
             if (
@@ -847,7 +847,7 @@ def clean_math_and_markdown(text):
                 and len(stripped) <= 95
                 and not stripped.endswith(".")
             ):
-                cleaned_lines.append(f"\U0001f4cc {stripped}")
+                cleaned_lines.append(f"📌 {stripped}")
             else:
                 cleaned_lines.append(line)
 
@@ -943,9 +943,9 @@ def generate_rtl_pdf(note_text, output_pdf_path):
 
         is_heading = False
         is_board = False
-        if idx == 0 or stripped.startswith("\U0001f4cc"):
+        if idx == 0 or stripped.startswith("📌"):
             is_heading = True
-            clean_line = stripped.lstrip("\U001f4cc").strip()
+            clean_line = stripped.lstrip("📌").strip()
         elif stripped.startswith(TAG_BOARD):
             is_board = True
             clean_line = stripped
@@ -1222,7 +1222,7 @@ def process_queued_session(
 
             first_line = next(
                 (
-                    ln.lstrip("\U0001f4cc").strip()
+                    ln.lstrip("📌").strip()
                     for ln in final_output.splitlines()
                     if ln.strip()
                 ),
@@ -1233,7 +1233,7 @@ def process_queued_session(
                 thread_id,
                 pdf_tmp.name,
                 pdf_filename,
-                f"\U0001f4c4 {first_line[:180]}",
+                f"📎 {first_line[:180]}",
                 markup_builder=build_format_menu_markup,
             )
 
