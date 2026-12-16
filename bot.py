@@ -42,7 +42,7 @@ topic_run_id = {}
 session_message_history = {}
 
 # Bounded deterministic cache
-PROMPT_VERSION = "v10_manual_trigger_and_cancel"
+PROMPT_VERSION = "v11_clear_all_messages_and_main_menu"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
@@ -58,6 +58,7 @@ BTN_HELP = "❓ راهنما"
 # Clear Submenu button labels
 BTN_CLEAR_QUEUE = "🗑 پاک کردن صف"
 BTN_CLEAR_ALL = "🧹 پاک کردن همه"
+BTN_CLEAR_MSGS = "🗑 پاک کردن تمام پیام‌ها"
 
 # Output Format Submenu button labels
 BTN_FORMAT_TEXT = "📝 تبدیل به متن"
@@ -76,6 +77,7 @@ MENU_BUTTONS = {
 CLEAR_MENU_BUTTONS = {
     BTN_CLEAR_QUEUE,
     BTN_CLEAR_ALL,
+    BTN_CLEAR_MSGS,
     BTN_BACK,
 }
 
@@ -382,16 +384,16 @@ def build_main_menu_markup(styled=True):
 def build_clear_menu_markup(styled=True):
     if styled:
         rows = [
-            [
-                {"text": BTN_CLEAR_QUEUE, "style": "warning"},
-                {"text": BTN_CLEAR_ALL, "style": "danger"},
-            ],
+            [{"text": BTN_CLEAR_QUEUE, "style": "warning"}],
+            [{"text": BTN_CLEAR_ALL, "style": "primary"}],
+            [{"text": BTN_CLEAR_MSGS, "style": "danger"}],
             [{"text": BTN_BACK}],
         ]
     else:
         rows = [
             [{"text": BTN_CLEAR_QUEUE}],
             [{"text": BTN_CLEAR_ALL}],
+            [{"text": BTN_CLEAR_MSGS}],
             [{"text": BTN_BACK}],
         ]
     payload = {
@@ -943,7 +945,7 @@ def generate_rtl_pdf(note_text, output_pdf_path):
         is_board = False
         if idx == 0 or stripped.startswith("\U0001f4cc"):
             is_heading = True
-            clean_line = stripped.lstrip("\U0001f4cc").strip()
+            clean_line = stripped.lstrip("\U001f4cc").strip()
         elif stripped.startswith(TAG_BOARD):
             is_board = True
             clean_line = stripped
@@ -1346,6 +1348,20 @@ def handle_new_note(message):
     )
 
 
+def reset_to_main_menu(message, text, record_history=False):
+    key = get_topic_key(message)
+    active_task.pop(key, None)
+    pending_format.pop(key, None)
+    send_status(
+        message.chat.id,
+        message.message_thread_id,
+        text,
+        auto_delete_seconds=10,
+        markup_builder=build_main_menu_markup,
+        record_history=record_history,
+    )
+
+
 @bot.message_handler(commands=["menu"])
 def handle_menu(message):
     key = get_topic_key(message)
@@ -1426,18 +1442,11 @@ def handle_menu_button(message):
         open_clear_menu(message)
     elif text == BTN_CLEAR_QUEUE:
         cancel_active_job(key)
-        history = session_message_history.pop(key, set())
-        for mid in history:
-            delete_message_safe(message.chat.id, mid)
         session_queues.pop(key, None)
         active_task.pop(key, None)
-        send_status(
-            message.chat.id,
-            message.message_thread_id,
-            "صف پردازش پاک شد و پیام‌های خروجی مربوط به آن از چت حذف شدند.",
-            auto_delete_seconds=10,
-            markup_builder=build_main_menu_markup,
-            record_history=False,
+        reset_to_main_menu(
+            message,
+            "صف پردازش پاک شد.",
         )
     elif text == BTN_CLEAR_ALL:
         cancel_active_job(key)
@@ -1446,13 +1455,20 @@ def handle_menu_button(message):
             delete_message_safe(message.chat.id, mid)
         session_queues.pop(key, None)
         active_task.pop(key, None)
-        send_status(
-            message.chat.id,
-            message.message_thread_id,
+        reset_to_main_menu(
+            message,
             "تمام وضعیت‌های این تاپیک ریست شد و پیام‌های ربات پاک شدند.",
-            auto_delete_seconds=10,
-            markup_builder=build_main_menu_markup,
-            record_history=False,
+        )
+    elif text == BTN_CLEAR_MSGS:
+        cancel_active_job(key)
+        history = session_message_history.pop(key, set())
+        for mid in history:
+            delete_message_safe(message.chat.id, mid)
+        session_queues.pop(key, None)
+        active_task.pop(key, None)
+        reset_to_main_menu(
+            message,
+            "تمام پیام‌های رد و بدل‌شده (ارسال‌های شما و ربات) حذف شدند.",
         )
     elif text == BTN_FORMAT_TEXT:
         handle_format_selection(message, "text")
@@ -1466,7 +1482,7 @@ def handle_menu_button(message):
         send_status(
             message.chat.id,
             message.message_thread_id,
-            "پردازش متوقف شد و به منوی اصلی برگشتی 👇",
+            "به منوی اصلی برگشتی 👇",
             markup_builder=build_main_menu_markup,
             record_history=False,
         )
