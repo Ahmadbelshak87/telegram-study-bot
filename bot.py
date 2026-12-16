@@ -41,7 +41,7 @@ status_message_ids = {}
 processing_topics = set()
 
 # Bounded deterministic cache
-PROMPT_VERSION = "v7_faryan_direct_support"
+PROMPT_VERSION = "v8_video_and_board_notes"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
@@ -99,6 +99,7 @@ TAG_EMPHASIS = "[\u062a\u0623\u06a9\u06cc\u062f \u0627\u0633\u062a\u0627\u062f]"
 TAG_IMPORTANT = "[\u0646\u06a9\u062a\u0647 \u0645\u0647\u0645]"
 TAG_EXTRA = "[\u0646\u06a9\u062a\u0647 \u062a\u06a9\u0645\u06cc\u0644\u06cc]"
 TAG_UNCLEAR = "[\u0646\u0627\u0645\u0641\u0647\u0648\u0645]"
+TAG_BOARD = "[\u062a\u062e\u062a\u0647]"
 
 CONFIG_CANDIDATES = [
     {"temperature": 0.0, "seed": 42, "max_output_tokens": 65536},
@@ -131,24 +132,31 @@ MATH_AND_SYMBOL_RULES = (
 )
 
 TAGGING_RULES = (
-    "MANDATORY BRACKET TAGS:\n"
+    "MANDATORY BRACKET TAGS & BOARD SEPARATION:\n"
     f"- Whenever the instructor emphasizes an exam point, warns students to pay attention, "
     f"or repeats a key exam concept, place {TAG_EMPHASIS} immediately next to that sentence.\n"
     f"- Whenever a crucial rule, theorem, formula, or key takeaway appears, mark it with {TAG_IMPORTANT}.\n"
     f"- When written notes/PDF are also provided, label any extra spoken point missing from "
     f"the written notes with {TAG_EXTRA}.\n"
     f"- If a spoken word is genuinely unintelligible, do not guess—mark it as {TAG_UNCLEAR}.\n"
+    f"- BOARD / SCREEN WRITING (CRITICAL FOR VIDEO & IMAGES): Whenever a video or slide/board "
+    f"image shows the instructor writing formulas, equations, steps, or text on the board/screen, "
+    f"ALWAYS separate it cleanly from the spoken explanation into its own block:\n"
+    f"  1) Leave a blank line before it.\n"
+    f"  2) Start the block on a new line with {TAG_BOARD} followed by the exact written text/formulas "
+    f"(using clean Unicode math notation).\n"
+    f"  3) Leave a blank line after the board block, then continue the instructor's spoken explanation.\n"
 )
 
 STUDY_NOTE_PROMPT = (
     "You are an expert academic transcriber and lecture note author. Carefully scan the "
-    "ENTIRE attached lecture audio, PDF, and/or note images from the very first second "
+    "ENTIRE attached lecture video, audio, PDF, and/or note images from the very first second "
     "(00:00) to the very last second, and produce a complete, faithful, well-structured "
     "lecture note in standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
     "1. FULL COVERAGE FROM START TO FINISH (ZERO OMISSION): Cover 100% of the lecture "
     "chronologically until the instructor's closing words. Include every explanation, "
-    "definition, derivation, transition, and example in full detail. Do NOT summarize, "
+    "definition, derivation, transition, board writing, and example in full detail. Do NOT summarize, "
     "shorten, skip sections, or stop early. Only fix punctuation and remove meaningless "
     "verbal hesitations or false starts.\n"
     "2. NUMBERED SECTIONS & FLOWING PARAGRAPHS (MANDATORY): Start with a clear main "
@@ -164,12 +172,12 @@ STUDY_NOTE_PROMPT = (
     + TAGGING_RULES
     + MATH_AND_SYMBOL_RULES
     + f"COMPLETION MARKER: ONLY after you have covered the entire lecture up to the "
-    f"very last second of the audio/materials, put {END_MARKER} on a separate final line.\n"
+    f"very last second of the audio/video/materials, put {END_MARKER} on a separate final line.\n"
 )
 
 EXAM_SUMMARY_PROMPT = (
     "You are an expert academic tutor preparing a high-yield night-before-exam review sheet. "
-    "Based strictly on the ENTIRE attached lecture audio, PDF, and/or note images for this "
+    "Based strictly on the ENTIRE attached lecture video, audio, PDF, and/or note images for this "
     "class session, write a concise, structured exam summary in standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
     "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# ' "
@@ -187,7 +195,7 @@ EXAM_SUMMARY_PROMPT = (
 
 PRACTICE_QUIZ_PROMPT = (
     "You are an expert university examiner. Based strictly on the ENTIRE attached lecture "
-    "audio, PDF, and/or note images for this class session, design a comprehensive practice "
+    "video, audio, PDF, and/or note images for this class session, design a comprehensive practice "
     "exam with a complete answer key in standard Persian (Farsi).\n"
     "Follow these rules strictly:\n"
     "1. STRUCTURE & NUMBERED SECTIONS (MANDATORY): Start with a main title prefixed with '# '. "
@@ -594,19 +602,19 @@ def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_conti
         send_status(
             chat_id,
             thread_id,
-            f"در حال تکمیل پایش بخش {part_num} ویس...",
+            f"در حال تکمیل پایش بخش {part_num} فایل...",
             markup_builder=build_format_menu_markup,
         )
         tail_excerpt = accumulated[-700:] if len(accumulated) > 700 else accumulated
         continuation_prompt = (
             "You are continuing a complete chronological Persian lecture note for the "
-            "attached lecture audio and/or materials.\n"
+            "attached lecture video, audio, and/or materials.\n"
             "Your previous output ended at the following excerpt:\n"
             "=== LAST EXCERPT ===\n"
             f"{tail_excerpt}\n"
             "=== END OF EXCERPT ===\n\n"
             "INSTRUCTIONS:\n"
-            "1. Locate that exact point in the attached audio/materials and continue "
+            "1. Locate that exact point in the attached audio/video/materials and continue "
             "immediately from the VERY NEXT spoken sentence through the end of the lecture.\n"
             "2. Do NOT repeat any earlier heading or paragraph.\n"
             "3. Continue the sequential Persian numbered sections ('## ...') separated by "
@@ -614,7 +622,7 @@ def generate_complete_note(uploaded_files, prompt, chat_id, thread_id, max_conti
             f"4. If the attached lecture actually has NO remaining content after the "
             f"excerpt above, reply ONLY with {END_MARKER}.\n"
             f"5. Otherwise write the remaining part in full and place {END_MARKER} on "
-            f"a separate final line once you reach the very last second of the audio.\n"
+            f"a separate final line once you reach the very last second of the lecture.\n"
             + TAGGING_RULES
             + MATH_AND_SYMBOL_RULES
         )
@@ -849,9 +857,13 @@ def generate_rtl_pdf(note_text, output_pdf_path):
             continue
 
         is_heading = False
+        is_board = False
         if idx == 0 or stripped.startswith("\U0001f4cc"):
             is_heading = True
             clean_line = stripped.lstrip("\U0001f4cc").strip()
+        elif stripped.startswith(TAG_BOARD):
+            is_board = True
+            clean_line = stripped
         elif (
             NUMBERED_HEADING_PATTERN.match(stripped)
             and len(stripped) <= 95
@@ -869,6 +881,11 @@ def generate_rtl_pdf(note_text, output_pdf_path):
             pdf.set_font("Vazir", "B", size=13 if idx > 0 else 15)
             pdf.set_text_color(20, 55, 110)
             line_h = 8.5
+        elif is_board:
+            pdf.ln(1.5)
+            pdf.set_font("Vazir", "B", size=11)
+            pdf.set_text_color(15, 100, 75)
+            line_h = 7.5
         else:
             pdf.set_font("Vazir", "", size=11)
             pdf.set_text_color(30, 30, 35)
@@ -886,7 +903,7 @@ def generate_rtl_pdf(note_text, output_pdf_path):
                 new_y="NEXT",
             )
 
-        if is_heading:
+        if is_heading or is_board:
             pdf.ln(1.5)
 
     pdf.output(output_pdf_path)
@@ -920,7 +937,7 @@ def process_queued_session(
         send_status(
             message.chat.id,
             thread_id,
-            "هیچ فایل یا لینکی در صف این تاپیک نیست. اول ویس، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان بفرست.",
+            "هیچ فایل یا لینکی در صف این تاپیک نیست. اول ویس، ویدیو، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان بفرست.",
             auto_delete_seconds=12,
             markup_builder=build_format_menu_markup,
         )
@@ -1170,7 +1187,7 @@ def handle_format_selection(message, output_format):
         send_status(
             message.chat.id,
             message.message_thread_id,
-            f"فایل، لینک Google Drive یا لینک کلاس فاریان (faryan.cloud/play/...) رو بفرست تا برات به {format_text} ({task['task_label']}) تبدیلش کنم 📥",
+            f"فایل (ویس، ویدیو، PDF)، لینک Google Drive یا لینک کلاس فاریان رو بفرست تا برات به {format_text} ({task['task_label']}) تبدیلش کنم 📥",
             markup_builder=build_format_menu_markup,
         )
 
@@ -1197,7 +1214,7 @@ def handle_new_note(message):
     send_status(
         message.chat.id,
         message.message_thread_id,
-        "لینک کلاس فاریان، لینک Google Drive یا فایل جدید رو بفرست و بعد «تبدیل به متن» یا «تبدیل به PDF» رو بزن 📥",
+        "لینک کلاس فاریان، لینک Google Drive یا فایل جدید (ویس/ویدیو/PDF) رو بفرست و بعد «تبدیل به متن» یا «تبدیل به PDF» رو بزن 📥",
         markup_builder=build_format_menu_markup,
     )
 
@@ -1241,7 +1258,7 @@ def handle_help(message):
     help_text = (
         "آماده ساخت جزوه، خلاصه شب امتحان و آزمون تمرینی هستم.\n\n"
         "۱. از منوی پایین دکمه دلخواهت (جزوه، خلاصه یا آزمون) را بزن تا منوی «تبدیل به متن» و «تبدیل به PDF» باز شود.\n"
-        "۲. لینک صفحه کلاس فاریان (faryan.cloud/play/...)، لینک Google Drive یا فایل ویس/PDF را بفرست.\n"
+        "۲. فایل ویس، ویدیو، PDF، عکس، لینک Google Drive یا لینک کلاس فاریان (faryan.cloud/play/...) را بفرست.\n"
         "۳. بعد از گرفتن خروجی در همان منو می‌مانی و با یک کلیک می‌توانی روش دوم را هم بگیری؛ برای فایل بعدی «🆕 ساخت جزوه جدید» را بزن."
     )
     send_status(
@@ -1313,7 +1330,7 @@ def handle_menu_button(message):
         handle_help(message)
 
 
-@bot.message_handler(content_types=["voice", "audio", "document", "photo"])
+@bot.message_handler(content_types=["voice", "audio", "document", "photo", "video"])
 def handle_file(message):
     file_id = None
     ext = ".bin"
@@ -1328,6 +1345,11 @@ def handle_file(message):
         name = message.audio.file_name or "audio.mp3"
         ext = os.path.splitext(name)[1] or ".mp3"
         label = f"Audio ({name})"
+    elif message.video:
+        file_id = message.video.file_id
+        name = message.video.file_name or "video.mp4"
+        ext = os.path.splitext(name)[1] or ".mp4"
+        label = f"Video ({name})"
     elif message.document:
         file_id = message.document.file_id
         name = message.document.file_name or "document.pdf"
