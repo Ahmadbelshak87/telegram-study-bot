@@ -39,10 +39,11 @@ active_task = {}
 status_message_ids = {}
 processing_topics = set()
 topic_run_id = {}
-session_message_history = {}
+bot_message_history = {}
+user_message_history = {}
 
 # Bounded deterministic cache
-PROMPT_VERSION = "v12_clean_emojis"
+PROMPT_VERSION = "v13_fixed_clear_menus"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
@@ -58,7 +59,7 @@ BTN_HELP = "❓ راهنما"
 # Clear Submenu button labels
 BTN_CLEAR_QUEUE = "🗑 پاک کردن صف"
 BTN_CLEAR_ALL = "🧹 پاک کردن همه"
-BTN_CLEAR_MSGS = "🗑 پاک کردن تمام پیام‌ها"
+BTN_CLEAR_MSGS = "💥 پاک کردن تمام پیام‌ها"
 
 # Output Format Submenu button labels
 BTN_FORMAT_TEXT = "📝 تبدیل به متن"
@@ -384,15 +385,13 @@ def build_main_menu_markup(styled=True):
 def build_clear_menu_markup(styled=True):
     if styled:
         rows = [
-            [{"text": BTN_CLEAR_QUEUE, "style": "warning"}],
-            [{"text": BTN_CLEAR_ALL, "style": "primary"}],
+            [{"text": BTN_CLEAR_QUEUE}, {"text": BTN_CLEAR_ALL, "style": "primary"}],
             [{"text": BTN_CLEAR_MSGS, "style": "danger"}],
             [{"text": BTN_BACK}],
         ]
     else:
         rows = [
-            [{"text": BTN_CLEAR_QUEUE}],
-            [{"text": BTN_CLEAR_ALL}],
+            [{"text": BTN_CLEAR_QUEUE}, {"text": BTN_CLEAR_ALL}],
             [{"text": BTN_CLEAR_MSGS}],
             [{"text": BTN_BACK}],
         ]
@@ -432,10 +431,16 @@ def get_active_markup_builder(key):
     return build_format_menu_markup if key in active_task else build_main_menu_markup
 
 
-def record_history_id(key, message_obj):
+def record_bot_message_id(key, message_obj):
     if not message_obj:
         return
-    session_message_history.setdefault(key, set()).add(message_obj.message_id)
+    bot_message_history.setdefault(key, set()).add(message_obj.message_id)
+
+
+def record_user_message_id(key, message_obj):
+    if not message_obj:
+        return
+    user_message_history.setdefault(key, set()).add(message_obj.message_id)
 
 
 def send_message_with_menu(
@@ -451,7 +456,7 @@ def send_message_with_menu(
             chat_id, text, reply_markup=markup_builder(styled=False), **kwargs
         )
     if record_history and sent:
-        record_history_id((chat_id, thread_id), sent)
+        record_bot_message_id((chat_id, thread_id), sent)
     return sent
 
 
@@ -486,7 +491,7 @@ def send_document_with_menu(
                 **kwargs,
             )
     if record_history and sent:
-        record_history_id((chat_id, thread_id), sent)
+        record_bot_message_id((chat_id, thread_id), sent)
     return sent
 
 
@@ -519,8 +524,9 @@ def cache_set(cache_key, value):
 def delete_message_safe(chat_id, message_id):
     try:
         bot.delete_message(chat_id, message_id)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def schedule_delete(chat_id, message_id, delay=15):
@@ -532,8 +538,11 @@ def schedule_delete(chat_id, message_id, delay=15):
 def cleanup_status_messages(key):
     chat_id, _ = key
     msg_ids = status_message_ids.pop(key, [])
+    bot_hist = bot_message_history.get(key)
     for mid in msg_ids:
         delete_message_safe(chat_id, mid)
+        if bot_hist:
+            bot_hist.discard(mid)
 
 
 def send_status(
@@ -545,10 +554,15 @@ def send_status(
     record_history=True,
 ):
     key = (chat_id, thread_id)
-    cleanup_status_messages(key)
+    if not auto_delete_seconds:
+        cleanup_status_messages(key)
     builder = markup_builder or get_active_markup_builder(key)
     sent = send_message_with_menu(
-        chat_id, thread_id, text, markup_builder=builder, record_history=record_history
+        chat_id,
+        thread_id,
+        text,
+        markup_builder=builder,
+        record_history=record_history and not auto_delete_seconds,
     )
     if auto_delete_seconds:
         schedule_delete(chat_id, sent.message_id, delay=auto_delete_seconds)
@@ -569,7 +583,7 @@ def send_permanent_to_topic(chat_id, thread_id, text, markup_builder=None):
         else:
             sent = bot.send_message(chat_id, chunk, **kwargs)
         if sent:
-            record_history_id(key, sent)
+            record_bot_message_id(key, sent)
 
 
 def is_transient_api_error(exc):
@@ -1348,17 +1362,16 @@ def handle_new_note(message):
     )
 
 
-def reset_to_main_menu(message, text, record_history=False):
+def reset_to_main_menu(message, text):
     key = get_topic_key(message)
     active_task.pop(key, None)
-    pending_format.pop(key, None)
     send_status(
         message.chat.id,
         message.message_thread_id,
         text,
-        auto_delete_seconds=10,
+        auto_delete_seconds=None,
         markup_builder=build_main_menu_markup,
-        record_history=record_history,
+        record_history=True,
     )
 
 
@@ -1368,17 +1381,18 @@ def handle_menu(message):
     cancel_active_job(key)
     active_task.pop(key, None)
     delete_message_safe(message.chat.id, message.message_id)
-    send_message_with_menu(
+    send_status(
         message.chat.id,
         message.message_thread_id,
         "منوی دکمه‌های ربات در پایین صفحه فعال شد 👇",
         markup_builder=build_main_menu_markup,
-        record_history=True,
     )
 
 
 @bot.message_handler(commands=["start", "help"])
 def handle_help(message):
+    key = get_topic_key(message)
+    record_user_message_id(key, message)
     help_text = (
         "آماده ساخت جزوه، خلاصه شب امتحان و آزمون تمرینی هستم.\n\n"
         "۱. از منوی پایین دکمه دلخواهت (جزوه، خلاصه یا آزمون) را بزن.\n"
@@ -1397,29 +1411,27 @@ def handle_help(message):
 @bot.message_handler(commands=["clear"])
 def handle_clear_cmd(message):
     key = get_topic_key(message)
+    record_user_message_id(key, message)
     cancel_active_job(key)
     session_queues.pop(key, None)
-    send_status(
-        message.chat.id,
-        message.message_thread_id,
-        "صف فایل‌های این تاپیک پاک شد.",
-        auto_delete_seconds=10,
-        record_history=False,
-    )
+    reset_to_main_menu(message, "✅ صف فایل‌های این تاپیک پاک شد.")
 
 
 @bot.message_handler(commands=["build"])
 def handle_build(message):
+    record_user_message_id(get_topic_key(message), message)
     open_format_menu(message, "build")
 
 
 @bot.message_handler(commands=["summary"])
 def handle_summary(message):
+    record_user_message_id(get_topic_key(message), message)
     open_format_menu(message, "summary")
 
 
 @bot.message_handler(commands=["quiz"])
 def handle_quiz(message):
+    record_user_message_id(get_topic_key(message), message)
     open_format_menu(message, "quiz")
 
 
@@ -1443,33 +1455,37 @@ def handle_menu_button(message):
     elif text == BTN_CLEAR_QUEUE:
         cancel_active_job(key)
         session_queues.pop(key, None)
-        active_task.pop(key, None)
         reset_to_main_menu(
             message,
-            "صف پردازش پاک شد.",
+            "✅ صف پردازش پاک شد و به منوی اصلی برگشتی 👇",
         )
     elif text == BTN_CLEAR_ALL:
         cancel_active_job(key)
-        history = session_message_history.pop(key, set())
-        for mid in history:
+        cleanup_status_messages(key)
+        bot_ids = bot_message_history.pop(key, set())
+        for mid in bot_ids:
             delete_message_safe(message.chat.id, mid)
         session_queues.pop(key, None)
-        active_task.pop(key, None)
         reset_to_main_menu(
             message,
-            "تمام وضعیت‌های این تاپیک ریست شد و پیام‌های ربات پاک شدند.",
+            "✅ صف ریست شد، پیام‌های ربات پاک شدند و به منوی اصلی برگشتی 👇",
         )
     elif text == BTN_CLEAR_MSGS:
         cancel_active_job(key)
-        history = session_message_history.pop(key, set())
-        for mid in history:
+        cleanup_status_messages(key)
+        bot_ids = bot_message_history.pop(key, set())
+        user_ids = user_message_history.pop(key, set())
+        for mid in bot_ids:
             delete_message_safe(message.chat.id, mid)
+        user_delete_failed = False
+        for mid in user_ids:
+            if not delete_message_safe(message.chat.id, mid):
+                user_delete_failed = True
         session_queues.pop(key, None)
-        active_task.pop(key, None)
-        reset_to_main_menu(
-            message,
-            "تمام پیام‌های رد و بدل‌شده (ارسال‌های شما و ربات) حذف شدند.",
-        )
+        status_note = "✅ تمام پیام‌های این تاپیک پاک شدند و به منوی اصلی برگشتی 👇"
+        if user_delete_failed:
+            status_note += "\n⚠️ برخی پیام‌های خودت پاک نشدند؛ مطمئن شو ربات در گروه ادمین با دسترسی «حذف پیام‌ها» باشد."
+        reset_to_main_menu(message, status_note)
     elif text == BTN_FORMAT_TEXT:
         handle_format_selection(message, "text")
     elif text == BTN_FORMAT_PDF:
@@ -1478,14 +1494,7 @@ def handle_menu_button(message):
         handle_new_note(message)
     elif text == BTN_BACK:
         cancel_active_job(key)
-        active_task.pop(key, None)
-        send_status(
-            message.chat.id,
-            message.message_thread_id,
-            "به منوی اصلی برگشتی 👇",
-            markup_builder=build_main_menu_markup,
-            record_history=False,
-        )
+        reset_to_main_menu(message, "به منوی اصلی برگشتی 👇")
     elif text == BTN_HELP:
         handle_help(message)
 
@@ -1524,7 +1533,7 @@ def handle_file(message):
         return
 
     key = get_topic_key(message)
-    record_history_id(key, message)
+    record_user_message_id(key, message)
 
     session_queues.setdefault(key, []).append(
         {"type": "telegram", "file_id": file_id, "ext": ext, "label": label}
@@ -1555,6 +1564,9 @@ def handle_file(message):
     content_types=["text"],
 )
 def handle_text(message):
+    key = get_topic_key(message)
+    record_user_message_id(key, message)
+
     raw_urls = URL_PATTERN.findall(message.text)
     if not raw_urls:
         return
@@ -1567,9 +1579,6 @@ def handle_text(message):
 
     if not items_to_add:
         return
-
-    key = get_topic_key(message)
-    record_history_id(key, message)
 
     session_queues.setdefault(key, []).extend(items_to_add)
 
