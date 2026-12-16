@@ -3,9 +3,20 @@ import json
 import copy
 import time
 import threading
+from datetime import datetime, timezone
 import requests
 
 GIST_FILENAME = "bot_config.json"
+STATE_GIST_FILENAME = "bot_runtime_state.json"
+
+START_TIME = time.time()
+
+DEFAULT_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+]
 
 DEFAULT_STUDY_NOTE_BODY = (
     "You are an expert academic transcriber and lecture note author. Carefully scan the "
@@ -73,6 +84,8 @@ DEFAULT_CONFIG = {
         "help": {"label": "❓ راهنما", "visible": True, "style": ""},
         "format_text": {"label": "📝 تبدیل به متن", "visible": True, "style": "primary"},
         "format_pdf": {"label": "📄 تبدیل به PDF", "visible": True, "style": "success"},
+        "manage_queue": {"label": "📋 مدیریت صف", "visible": True, "style": ""},
+        "ask_note": {"label": "💬 پرسش از جزوه", "visible": True, "style": ""},
         "new_note": {"label": "🆕 ساخت جزوه جدید", "visible": True, "style": ""},
         "clear_queue": {"label": "🗑 پاک کردن صف", "visible": True, "style": ""},
         "clear_all": {"label": "🧹 پاک کردن همه", "visible": True, "style": "primary"},
@@ -95,17 +108,38 @@ DEFAULT_CONFIG = {
         "new_note_done": "صف خالی شد. لینک کلاس فاریان، لینک Google Drive یا فایل جدید (ویس/ویدیو/PDF) رو بفرست و بعد «تبدیل به متن» یا «تبدیل به PDF» رو بزن 📥",
         "format_empty": "وارد بخش «{task_label}» شدی.\nفایل (ویس، ویدیو، PDF) یا لینک را بفرست و بعد از منوی پایین «تبدیل به متن» یا «تبدیل به PDF» را بزن 👇",
         "format_queued": "نوع خروجی «{task_label}» رو از منوی پایین انتخاب کن 👇\n({count} فایل/لینک آماده در صف هست؛ اگر فایل جدید داری دکمه «{new_note_btn}» رو بزن)",
+        "ask_mode_prompt": "💬 حالت پرسش‌وپاسخ روی آخرین جزوه این تاپیک فعال شد.\nهر سؤالی درباره این جلسه داری بفرست (برای خروج «بازگشت به منوی اصلی» را بزن).",
     },
     "prompts": {
         "build": DEFAULT_STUDY_NOTE_BODY,
         "summary": DEFAULT_EXAM_SUMMARY_BODY,
         "quiz": DEFAULT_PRACTICE_QUIZ_BODY,
     },
+    "models": list(DEFAULT_MODELS),
+    "settings": {
+        "video_mode": "full",
+        "help_auto_delete": 0,
+    },
+    "access_control": {
+        "enabled": False,
+        "allowed_ids": [],
+    },
     "custom_buttons": [],
 }
 
 _lock = threading.RLock()
+_gist_io_lock = threading.Lock()
 _config = copy.deepcopy(DEFAULT_CONFIG)
+
+# Debounced runtime state sync
+_state_timer = None
+_pending_runtime_state = None
+
+# Telemetry & Diagnostics
+_stats_lock = threading.Lock()
+_model_stats = {}
+_recent_errors = []
+MAX_RECENT_ERRORS = 12
 
 
 def _get_gist_credentials():
@@ -126,6 +160,70 @@ def _deep_merge(base, override):
     return result
 
 
+def record_model_stat(model_name, success=True):
+    with _stats_lock:
+        entry = _model_stats.setdefault(model_name, {"ok": 0, "fail": 0})
+        if success:
+            entry["ok"] += 1
+        else:
+            entry["fail"] += 1
+
+
+def record_error(context, exc):
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    msg = f"[{ts}] {context}: {str(exc)[:220]}"
+    with _stats_lock:
+        _recent_errors.append(msg)
+        if len(_recent_errors) > MAX_RECENT_ERRORS:
+            del _recent_errors[:-MAX_RECENT_ERRORS]
+
+
+def clear_error_log():
+    with _stats_lock:
+        _recent_errors.clear()
+
+
+def get_diagnostics_report(extra_info=None):
+    uptime_sec = int(time.time() - START_TIME)
+    hours, rem = divmod(uptime_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+
+    lines = [
+        "📊 وضعیت زنده ربات و گزارش سیستم",
+        f"⏱ مدت زمان روشن بودن: {hours} ساعت و {minutes} دقیقه و {seconds} ثانیه",
+    ]
+
+    if extra_info:
+        for label, val in extra_info.items():
+            lines.append(f"• {label}: {val}")
+
+    with _lock:
+        ac = _config.get("access_control", {})
+        ac_state = "فعال 🔒" if ac.get("enabled") else "غیرفعال 🔓"
+        ac_count = len(ac.get("allowed_ids", []))
+        vmode = _config.get("settings", {}).get("video_mode", "full")
+        vmode_fa = "کامل (صدا + تخته) 🎥" if vmode == "full" else "سریع (فقط صدا) 🎧"
+        lines.append(f"• قفل دسترسی: {ac_state} ({ac_count} آیدی مجاز)")
+        lines.append(f"• حالت پردازش ویدیو: {vmode_fa}")
+
+    with _stats_lock:
+        if _model_stats:
+            lines.append("\n🧠 آمار مدل‌های هوش مصنوعی:")
+            for m, st in _model_stats.items():
+                lines.append(f"  - {m}: {st['ok']} موفق | {st['fail']} خطا")
+        else:
+            lines.append("\n🧠 آمار مدل‌ها: هنوز درخواستی پردازش نشده است.")
+
+        if _recent_errors:
+            lines.append(f"\n⚠️ آخرین خطاها ({len(_recent_errors)} مورد):")
+            for err in _recent_errors[-6:]:
+                lines.append(f"  • {err}")
+        else:
+            lines.append("\n✅ هیچ خطایی از زمان روشن شدن ربات ثبت نشده است.")
+
+    return "\n".join(lines)
+
+
 def load_config():
     global _config
     gist_id, token = _get_gist_credentials()
@@ -138,11 +236,12 @@ def load_config():
         "Accept": "application/vnd.github+json",
     }
     try:
-        resp = requests.get(
-            f"https://api.github.com/gists/{gist_id}",
-            headers=headers,
-            timeout=15,
-        )
+        with _gist_io_lock:
+            resp = requests.get(
+                f"https://api.github.com/gists/{gist_id}",
+                headers=headers,
+                timeout=15,
+            )
         resp.raise_for_status()
         data = resp.json()
         files = data.get("files", {})
@@ -162,6 +261,7 @@ def load_config():
         print("[Config] Loaded successfully from GitHub Gist.")
         return True, "تنظیمات با موفقیت از GitHub Gist بارگذاری شد."
     except Exception as exc:
+        record_error("load_config", exc)
         print(f"[Config] Failed to load from Gist: {exc}")
         return False, f"خطا در خواندن Gist: {exc}"
 
@@ -186,18 +286,103 @@ def save_config():
         }
     }
     try:
-        resp = requests.patch(
-            f"https://api.github.com/gists/{gist_id}",
-            headers=headers,
-            json=body,
-            timeout=15,
-        )
+        with _gist_io_lock:
+            resp = requests.patch(
+                f"https://api.github.com/gists/{gist_id}",
+                headers=headers,
+                json=body,
+                timeout=15,
+            )
         resp.raise_for_status()
         print("[Config] Saved to GitHub Gist.")
         return True, "ذخیره شد و روی GitHub Gist همگام‌سازی گردید."
     except Exception as exc:
+        record_error("save_config", exc)
         print(f"[Config] Failed to save to Gist: {exc}")
         return False, f"در حافظه اعمال شد ولی ذخیره در Gist خطا داد: {exc}"
+
+
+def load_runtime_state():
+    gist_id, token = _get_gist_credentials()
+    if not gist_id or not token:
+        return {}
+
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+    }
+    try:
+        with _gist_io_lock:
+            resp = requests.get(
+                f"https://api.github.com/gists/{gist_id}",
+                headers=headers,
+                timeout=15,
+            )
+        resp.raise_for_status()
+        files = resp.json().get("files", {})
+        file_obj = files.get(STATE_GIST_FILENAME)
+        if not file_obj:
+            return {}
+        raw = (file_obj.get("content") or "").strip()
+        parsed = json.loads(raw) if raw else {}
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception as exc:
+        record_error("load_runtime_state", exc)
+        print(f"[State] Failed to load runtime state: {exc}")
+        return {}
+
+
+def _flush_runtime_state():
+    global _pending_runtime_state, _state_timer
+    with _lock:
+        snapshot = _pending_runtime_state
+        _pending_runtime_state = None
+        _state_timer = None
+
+    if snapshot is None:
+        return
+
+    gist_id, token = _get_gist_credentials()
+    if not gist_id or not token:
+        return
+
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github+json",
+    }
+    body = {
+        "files": {
+            STATE_GIST_FILENAME: {
+                "content": json.dumps(snapshot, ensure_ascii=False),
+            }
+        }
+    }
+    try:
+        with _gist_io_lock:
+            resp = requests.patch(
+                f"https://api.github.com/gists/{gist_id}",
+                headers=headers,
+                json=body,
+                timeout=15,
+            )
+        resp.raise_for_status()
+    except Exception as exc:
+        record_error("save_runtime_state", exc)
+        print(f"[State] Failed to save runtime state: {exc}")
+
+
+def schedule_save_runtime_state(state_snapshot, delay=3.0):
+    global _pending_runtime_state, _state_timer
+    gist_id, token = _get_gist_credentials()
+    if not gist_id or not token:
+        return
+    with _lock:
+        _pending_runtime_state = state_snapshot
+        if _state_timer is not None:
+            _state_timer.cancel()
+        _state_timer = threading.Timer(delay, _flush_runtime_state)
+        _state_timer.daemon = True
+        _state_timer.start()
 
 
 def get_config_snapshot():
@@ -241,6 +426,100 @@ def get_prompt(task_key):
         return _config["prompts"].get(task_key) or DEFAULT_CONFIG["prompts"].get(task_key, "")
 
 
+def get_models():
+    with _lock:
+        models = _config.get("models")
+        if isinstance(models, list) and models:
+            return list(models)
+    return list(DEFAULT_MODELS)
+
+
+def update_models(model_list):
+    cleaned = [m.strip() for m in model_list if m and m.strip()]
+    if not cleaned:
+        return False, "لیست مدل‌ها نمی‌تواند خالی باشد."
+    with _lock:
+        _config["models"] = cleaned
+    return save_config()
+
+
+def reset_models_default():
+    with _lock:
+        _config["models"] = list(DEFAULT_MODELS)
+    return save_config()
+
+
+def get_setting(key, default=None):
+    with _lock:
+        return _config.get("settings", {}).get(key, default)
+
+
+def update_setting(key, value):
+    with _lock:
+        _config.setdefault("settings", {})[key] = value
+    return save_config()
+
+
+def get_access_control():
+    with _lock:
+        ac = _config.get("access_control") or {"enabled": False, "allowed_ids": []}
+        return copy.deepcopy(ac)
+
+
+def is_admin_user(user_id):
+    if user_id is None:
+        return False
+    raw = os.environ.get("ADMIN_USER_ID", "").strip()
+    if not raw:
+        return False
+    allowed = {x.strip() for x in raw.split(",") if x.strip()}
+    return str(user_id) in allowed
+
+
+def is_chat_allowed(chat_id, user_id=None):
+    with _lock:
+        ac = _config.get("access_control") or {}
+        if not ac.get("enabled", False):
+            return True
+        allowed = {str(x).strip() for x in ac.get("allowed_ids", []) if str(x).strip()}
+
+    if is_admin_user(user_id):
+        return True
+    if chat_id is not None and str(chat_id) in allowed:
+        return True
+    if user_id is not None and str(user_id) in allowed:
+        return True
+    return False
+
+
+def toggle_access_control():
+    with _lock:
+        ac = _config.setdefault("access_control", {"enabled": False, "allowed_ids": []})
+        ac["enabled"] = not bool(ac.get("enabled", False))
+    return save_config()
+
+
+def add_allowed_id(raw_id):
+    clean = str(raw_id).strip()
+    if not clean or not (clean.isdigit() or (clean.startswith("-") and clean[1:].isdigit())):
+        return False, "آیدی باید فقط شامل عدد باشد (برای گروه‌ها ممکن است با خط تیره - شروع شود)."
+    with _lock:
+        ac = _config.setdefault("access_control", {"enabled": False, "allowed_ids": []})
+        ids = ac.setdefault("allowed_ids", [])
+        if clean not in ids:
+            ids.append(clean)
+    return save_config()
+
+
+def remove_allowed_id(raw_id):
+    clean = str(raw_id).strip()
+    with _lock:
+        ac = _config.setdefault("access_control", {"enabled": False, "allowed_ids": []})
+        ids = ac.get("allowed_ids", [])
+        ac["allowed_ids"] = [x for x in ids if str(x).strip() != clean]
+    return save_config()
+
+
 def get_custom_buttons():
     with _lock:
         return copy.deepcopy(_config.get("custom_buttons", []))
@@ -273,6 +552,16 @@ def update_button_label(btn_key, new_label):
         if btn_key not in _config["buttons"]:
             return False, "دکمه پیدا نشد."
         _config["buttons"][btn_key]["label"] = new_label.strip()
+    return save_config()
+
+
+def update_button_style(btn_key, style):
+    if style not in ("", "success", "primary", "danger"):
+        return False, "رنگ نامعتبر است."
+    with _lock:
+        if btn_key not in _config["buttons"]:
+            return False, "دکمه پیدا نشد."
+        _config["buttons"][btn_key]["style"] = style
     return save_config()
 
 
@@ -356,4 +645,3 @@ def reset_to_defaults():
     with _lock:
         _config = copy.deepcopy(DEFAULT_CONFIG)
     return save_config()
-  
