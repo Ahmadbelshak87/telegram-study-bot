@@ -43,7 +43,7 @@ user_message_history = {}
 last_generated_notes = {}
 
 # Bounded deterministic cache
-PROMPT_VERSION = "v15_full_upgrades"
+PROMPT_VERSION = "v16_chunked_transcription"
 MAX_CACHE_ENTRIES = 20
 result_cache = OrderedDict()
 
@@ -416,6 +416,359 @@ def maybe_extract_audio_only(file_path, local_paths):
     if os.path.exists(audio_path):
         os.remove(audio_path)
     return file_path
+
+
+AUDIO_EXTS = (".mp3", ".ogg", ".oga", ".opus", ".wav", ".m4a", ".aac", ".flac")
+TRANSCRIBE_CHUNK_SECONDS = 360
+TRANSCRIBE_OVERLAP_SECONDS = 4
+
+TRANSCRIBE_PROMPT_TEMPLATE = (
+    "You are a precise verbatim transcriber of university lectures.\n"
+    "This audio file is segment {idx} of {total} of a longer lecture recording "
+    "(from {start} to {end} of the lecture).\n"
+    "Transcribe ALL speech in this segment exactly as spoken, in the language that is "
+    "spoken (keep English technical terms, names, numbers, and formulas in their "
+    "original form).\n"
+    "Follow these rules strictly:\n"
+    "1. Write ONLY the plain transcript text. Do not add headings, notes, summaries, "
+    "translations, or explanations. Do not use markdown or bullet points.\n"
+    "2. Do NOT summarize, shorten, skip, or paraphrase. Every spoken content word must "
+    "appear in your output.\n"
+    "3. Do NOT repeat any sentence, phrase, or paragraph. Never loop. After the last "
+    "spoken word of this segment, stop immediately.\n"
+    "4. If a word is genuinely unclear, write [\u0646\u0627\u0645\u0641\u0647\u0648\u0645] instead of guessing or skipping it.\n"
+    "5. Keep the instructor's order. Put a blank line between paragraphs when the topic "
+    "changes.\n"
+    "6. Ignore any silence, music, or noise at the start and end of the segment.\n"
+)
+
+
+def is_audio_file(file_path):
+    return os.path.splitext(file_path)[1].lower() in AUDIO_EXTS
+
+
+def _fmt_timestamp(seconds):
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def get_media_duration(file_path):
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            res = subprocess.run(
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    file_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            val = (res.stdout or "").strip()
+            if val:
+                return float(val)
+        except Exception:
+            pass
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        try:
+            res = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-i", file_path],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
+            if m:
+                return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        except Exception:
+            pass
+    return 0.0
+
+
+def split_audio_into_chunks(
+    file_path,
+    tmp_dir,
+    segment_seconds=TRANSCRIBE_CHUNK_SECONDS,
+    overlap_seconds=TRANSCRIBE_OVERLAP_SECONDS,
+):
+    """Split a long audio file into overlapping short MP3 chunks.
+    Returns a list of (chunk_path, start_sec, end_sec), or None if ffmpeg fails.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    duration = get_media_duration(file_path)
+    if duration and duration <= segment_seconds + overlap_seconds:
+        return [(file_path, 0.0, duration)]
+
+    chunks = []
+    start = 0.0
+    idx = 1
+    while True:
+        if duration and start >= duration - 1:
+            break
+        length = segment_seconds + overlap_seconds
+        if duration:
+            length = min(length, duration - start)
+        out_path = os.path.join(tmp_dir, f"chunk_{idx:03d}.mp3")
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{start:.2f}",
+                    "-t",
+                    f"{length:.2f}",
+                    "-i",
+                    file_path,
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "96k",
+                    out_path,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=300,
+            )
+        except Exception:
+            res = None
+
+        if res is not None and res.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 2000:
+            chunks.append((out_path, start, start + length))
+        elif duration and start > 0:
+            break
+
+        if not duration:
+            # Unknown duration: stop when ffmpeg produces no more audio.
+            if not chunks or (res is not None and res.returncode != 0):
+                break
+        start += segment_seconds
+        idx += 1
+        if idx > 200:
+            break
+
+    return chunks or None
+
+
+def _norm_transcript_word(word):
+    return re.sub(r"[^\w\u0600-\u06FF]", "", word).lower()
+
+
+def drop_repeated_sentence_tail(text):
+    """Cut the text at the first exact repeated long sentence (model looping)."""
+    if not text:
+        return text
+    sentences = re.split(r"(?<=[.!?\u061f\u06d4])\s+|\n+", text)
+    seen = set()
+    kept = []
+    for sentence in sentences:
+        norm = re.sub(r"\s+", " ", sentence).strip()
+        if len(norm) >= 25:
+            if norm in seen:
+                break
+            seen.add(norm)
+        if norm:
+            kept.append(norm)
+    return " ".join(kept)
+
+
+def merge_overlapping_transcripts(existing, new_text, max_overlap_words=100):
+    """Append a new transcript chunk to the accumulated text and remove the
+    overlapping words that appear at the end of the old text."""
+    new_text = (new_text or "").strip()
+    if not existing:
+        return new_text
+    if not new_text:
+        return existing
+
+    a_words = existing.split()
+    b_words = new_text.split()
+    limit = min(max_overlap_words, len(a_words), len(b_words))
+    overlap = 0
+    for k in range(limit, 2, -1):
+        if [_norm_transcript_word(w) for w in a_words[-k:]] == [
+            _norm_transcript_word(w) for w in b_words[:k]
+        ]:
+            overlap = k
+            break
+    if overlap:
+        b_words = b_words[overlap:]
+    if not b_words:
+        return existing
+    return existing.rstrip() + " " + " ".join(b_words)
+
+
+def remove_duplicate_blocks(text):
+    """Remove paragraphs that appear more than once (model repetition)."""
+    blocks = re.split(r"\n{2,}", text or "")
+    seen = set()
+    result = []
+    for block in blocks:
+        norm = re.sub(r"\s+", " ", block).strip()
+        if len(norm) >= 120:
+            if norm in seen:
+                continue
+            seen.add(norm)
+        result.append(block)
+    return "\n\n".join(result)
+
+
+def transcribe_chunk_with_ai(chunk_path, idx, total, start_sec, end_sec, key, run_id):
+    uploaded = upload_file_with_retry(chunk_path)
+    try:
+        if is_job_cancelled(key, run_id):
+            raise InterruptedError("Cancelled by user.")
+        prompt = TRANSCRIBE_PROMPT_TEMPLATE.format(
+            idx=idx,
+            total=total,
+            start=_fmt_timestamp(start_sec),
+            end=_fmt_timestamp(end_sec),
+        )
+        resp = generate_content_with_retry([uploaded, prompt])
+        text = (resp.text or "").strip()
+        return drop_repeated_sentence_tail(text)
+    finally:
+        try:
+            client.files.delete(name=uploaded.name)
+        except Exception:
+            pass
+
+
+def transcribe_audio_files_chunked(
+    audio_paths, chat_id, thread_id, key, run_id, temp_dirs
+):
+    """Split each audio file into short chunks, transcribe chunk by chunk, and
+    merge the parts into one transcript without duplicated overlap."""
+    transcript_parts = []
+    for file_idx, path in enumerate(audio_paths, 1):
+        if is_job_cancelled(key, run_id):
+            raise InterruptedError("Cancelled by user.")
+        tmp_dir = tempfile.mkdtemp()
+        temp_dirs.append(tmp_dir)
+        chunks = split_audio_into_chunks(path, tmp_dir)
+        if not chunks:
+            chunks = [(path, 0.0, get_media_duration(path))]
+        total_chunks = len(chunks)
+        for c_idx, (chunk_path, start_sec, end_sec) in enumerate(chunks, 1):
+            if is_job_cancelled(key, run_id):
+                raise InterruptedError("Cancelled by user.")
+            send_status(
+                chat_id,
+                thread_id,
+                f"در حال تبدیل صوت به متن... بخش {c_idx} از {total_chunks}"
+                + (f" (فایل {file_idx} از {len(audio_paths)})" if len(audio_paths) > 1 else ""),
+                markup_builder=build_format_menu_markup,
+            )
+            part_text = transcribe_chunk_with_ai(
+                chunk_path, c_idx, total_chunks, start_sec, end_sec, key, run_id
+            )
+            if part_text:
+                transcript_parts.append(part_text)
+
+    transcript = ""
+    for part in transcript_parts:
+        transcript = merge_overlapping_transcripts(transcript, part)
+    return transcript.strip()
+
+
+def build_transcript_context(transcript):
+    return (
+        "IMPORTANT: The audio of this lecture was split into short segments and fully "
+        "transcribed below. This transcript is the complete and faithful record of the "
+        "entire lecture from the first second to the last second. Where the rules above "
+        "mention an 'attached lecture video, audio, PDF, or images', your source material "
+        "is this full transcript text instead.\n"
+        "=== FULL LECTURE TRANSCRIPT (START) ===\n"
+        f"{transcript}\n"
+        "=== FULL LECTURE TRANSCRIPT (END) ==="
+    )
+
+
+def generate_from_transcript(
+    transcript, prompt, use_continuation, chat_id, thread_id, key, run_id, max_continuations=4
+):
+    transcript_context = build_transcript_context(transcript)
+    first_resp = generate_content_with_retry([prompt + "\n\n" + transcript_context])
+    if is_job_cancelled(key, run_id):
+        raise InterruptedError("Cancelled by user.")
+
+    first_text = (first_resp.text or "").strip()
+    if not use_continuation:
+        return first_text, bool(first_text)
+    if END_MARKER in first_text:
+        return first_text.replace(END_MARKER, "").strip(), True
+
+    accumulated = first_text
+    is_complete = False
+
+    for part_num in range(2, max_continuations + 2):
+        if is_job_cancelled(key, run_id):
+            raise InterruptedError("Cancelled by user.")
+        send_status(
+            chat_id,
+            thread_id,
+            f"در حال تکمیل پایش بخش {part_num}...",
+            markup_builder=build_format_menu_markup,
+        )
+        tail_excerpt = accumulated[-900:] if len(accumulated) > 900 else accumulated
+        continuation_prompt = (
+            prompt
+            + "\n\n"
+            + transcript_context
+            + "\n\n=== END OF YOUR PREVIOUS OUTPUT ===\n"
+            + tail_excerpt
+            + "\n=== END OF EXCERPT ===\n\n"
+            "You are continuing the SAME output for the SAME transcript above. "
+            "Your previous output ended at the excerpt above.\n"
+            "INSTRUCTIONS:\n"
+            "1. Continue immediately from the VERY NEXT sentence of the transcript after that excerpt.\n"
+            "2. Do NOT repeat any earlier heading or paragraph. Do not restart the document.\n"
+            "3. Keep the same format rules (numbered Persian sections, flowing paragraphs, zero summarizing).\n"
+            f"4. If the transcript has NO remaining content after the excerpt, reply ONLY with {END_MARKER}.\n"
+            f"5. Otherwise write the rest in full and put {END_MARKER} on a separate final line after the last second.\n"
+            + TAGGING_RULES
+            + MATH_AND_SYMBOL_RULES
+        )
+        cont_resp = generate_content_with_retry([continuation_prompt])
+        if is_job_cancelled(key, run_id):
+            raise InterruptedError("Cancelled by user.")
+
+        cont_text = (cont_resp.text or "").strip()
+        has_end = END_MARKER in cont_text
+        cleaned_chunk = cont_text.replace(END_MARKER, "").strip()
+
+        if not cleaned_chunk:
+            if has_end:
+                is_complete = True
+            break
+
+        probe = cleaned_chunk[:120]
+        if len(probe) >= 60 and probe in accumulated:
+            if has_end:
+                is_complete = True
+            break
+
+        accumulated = f"{accumulated}\n\n{cleaned_chunk}" if accumulated else cleaned_chunk
+        if has_end:
+            is_complete = True
+            break
+
+    return accumulated.strip(), is_complete
 
 
 def _make_btn_obj(label, style="", styled=True):
@@ -1352,40 +1705,79 @@ def process_queued_session(
             if cached_output is not None:
                 final_output = cached_output
             else:
-                for file_path in downloaded_file_paths:
-                    if is_job_cancelled(key, run_id):
-                        return
-                    uploaded = upload_file_with_retry(file_path)
-                    uploaded_files.append(uploaded)
-
-                if is_job_cancelled(key, run_id):
-                    return
-
-                send_status(
-                    chat_id,
-                    thread_id,
-                    f"در حال پردازش {len(downloaded_file_paths)} فایل با هوش مصنوعی برای {task_label} ({format_label})...",
-                    markup_builder=build_format_menu_markup,
+                audio_paths_only = (
+                    bool(downloaded_file_paths)
+                    and all(is_audio_file(p) for p in downloaded_file_paths)
+                    and bool(shutil.which("ffmpeg"))
                 )
 
-                if use_continuation:
-                    raw_output, is_complete = generate_complete_note(
-                        uploaded_files,
+                if audio_paths_only:
+                    send_status(
+                        chat_id,
+                        thread_id,
+                        f"در حال تکه‌تکه کردن و تبدیل صوت به متن برای {task_label} ({format_label})...",
+                        markup_builder=build_format_menu_markup,
+                    )
+                    transcript = transcribe_audio_files_chunked(
+                        downloaded_file_paths, chat_id, thread_id, key, run_id, temp_dirs
+                    )
+                    if is_job_cancelled(key, run_id):
+                        return
+                    if not transcript:
+                        raise RuntimeError("متنی از فایل صوتی استخراج نشد.")
+
+                    send_status(
+                        chat_id,
+                        thread_id,
+                        f"در حال نوشتن {task_label} از متن پیاده‌شده ({len(transcript)} کاراکتر)...",
+                        markup_builder=build_format_menu_markup,
+                    )
+                    raw_output, is_complete = generate_from_transcript(
+                        transcript,
                         prompt,
+                        use_continuation,
                         chat_id,
                         thread_id,
                         key,
                         run_id,
                     )
                 else:
-                    response = generate_content_with_retry([*uploaded_files, prompt])
-                    raw_output = response.text or "No output generated."
-                    is_complete = bool(response.text)
+                    for file_path in downloaded_file_paths:
+                        if is_job_cancelled(key, run_id):
+                            return
+                        uploaded = upload_file_with_retry(file_path)
+                        uploaded_files.append(uploaded)
+
+                    if is_job_cancelled(key, run_id):
+                        return
+
+                    send_status(
+                        chat_id,
+                        thread_id,
+                        f"در حال پردازش {len(downloaded_file_paths)} فایل با هوش مصنوعی برای {task_label} ({format_label})...",
+                        markup_builder=build_format_menu_markup,
+                    )
+
+                    if use_continuation:
+                        raw_output, is_complete = generate_complete_note(
+                            uploaded_files,
+                            prompt,
+                            chat_id,
+                            thread_id,
+                            key,
+                            run_id,
+                        )
+                    else:
+                        response = generate_content_with_retry([*uploaded_files, prompt])
+                        raw_output = response.text or "No output generated."
+                        is_complete = bool(response.text)
 
                 if is_job_cancelled(key, run_id):
                     return
 
-                final_output = clean_math_and_markdown(raw_output or "No output generated.")
+                final_output = clean_math_and_markdown(
+                    remove_duplicate_blocks(raw_output or "No output generated.")
+                )
                 if is_complete and final_output:
                     cache_set(cache_key, final_output)
 

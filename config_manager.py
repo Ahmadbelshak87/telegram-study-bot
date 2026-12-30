@@ -39,6 +39,13 @@ DEFAULT_STUDY_NOTE_BODY = (
     "3. When written notes/PDF are also attached, align headings and exact technical "
     "spelling with them and integrate the complete spoken explanations underneath.\n"
     "4. Keep technical English terms alongside their Persian equivalents where mentioned.\n"
+    "5. NO REPETITION: Never repeat a sentence, paragraph, or section. If you notice you already "
+    "wrote something, continue forward. Take every passage of the transcript exactly once.\n"
+    "6. NO DROPPED WORDS: Every spoken content word must appear in the note. If a word is "
+    "genuinely unclear, write [\u0646\u0627\u0645\u0641\u0647\u0648\u0645] and continue; never skip a phrase.\n"
+    "7. SPELLING: Write standard formal Persian with correct spacing (\u0646\u06cc\u0645\u200c\u0641\u0627\u0635\u0644\u0647). Use one "
+    "consistent spelling for every name and technical term. Keep people, book, and software names "
+    "in their standard form; do not invent facts or examples the instructor did not say.\n"
 )
 
 DEFAULT_EXAM_SUMMARY_BODY = (
